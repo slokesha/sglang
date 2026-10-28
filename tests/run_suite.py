@@ -103,6 +103,16 @@ suites = {
         TestFile("test_qwen4_hyperconnection.py"),
         TestFile("test_sigmoid_mul.py"),
         TestFile("test_convrot_int8.py"),
+        TestFile("deepklox/test_flash_attn_deepklox_api.py"),
+        TestFile("deepklox/test_deepklox_api_parity.py"),
+        TestFile("deepklox/test_mhc_deepklox.py"),
+        TestFile("deepklox/test_deepklox_backends.py"),
+        TestFile("deepklox/test_deepklox_gdn_numerics.py"),
+        TestFile("deepklox/test_deepklox_qsa_numerics.py"),
+        TestFile("deepklox/test_deepklox_hc_ops.py"),
+        TestFile("deepklox/test_deepklox_mhc_numerics.py"),
+        TestFile("deepklox/test_deepklox_hc_numerics.py"),
+        TestFile("deepklox/test_moe_deepklox.py"),
     ],
     # Nightly suite: exercises the wheel installed in the intel/sgl-kernel-xpu-dev
     # nightly image. Populate with longer-running or full-shape tests that are
