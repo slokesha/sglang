@@ -95,12 +95,12 @@ struct TopKRenormProbsSingleCTA : public __SYCL_KER_CONFIG_CONVENTION__ {
 
   sycl::local_accessor<uint32_t, 1> subgroup_hist_;
   sycl::local_accessor<uint32_t, 1> scalars_;
-  sycl::local_accessor<float, 1> block_sum_;
+  sycl::local_accessor<float, 1> subgroup_sum_;
 
   void sycl_ker_config_convention(sycl::handler& cgh) {
     subgroup_hist_ = sycl::local_accessor<uint32_t, 1>(sycl::range<1>(kNumSubGroups * kRadix), cgh);
     scalars_ = sycl::local_accessor<uint32_t, 1>(sycl::range<1>(2), cgh);
-    block_sum_ = sycl::local_accessor<float, 1>(sycl::range<1>(1), cgh);
+    subgroup_sum_ = sycl::local_accessor<float, 1>(sycl::range<1>(kNumSubGroups), cgh);
   }
 
   TopKRenormProbsSingleCTA(
@@ -197,9 +197,6 @@ struct TopKRenormProbsSingleCTA : public __SYCL_KER_CONFIG_CONVENTION__ {
 
     const float pivot = static_cast<float>(Traits::from_ordered(static_cast<OrderedType>(scalars_[0])));
 
-    if (tid == 0) block_sum_[0] = 0.0f;
-    item.barrier(sycl::access::fence_space::local_space);
-
     constexpr uint32_t kVecSize = 4;
     using vec_in = vec_t<DType, kVecSize>;
     const uint32_t num_vec_elems = vocab_u32 / kVecSize;
@@ -222,18 +219,14 @@ struct TopKRenormProbsSingleCTA : public __SYCL_KER_CONFIG_CONVENTION__ {
       thread_sum += sycl::select(0.0f, val, val >= pivot);
     }
 
-    float warp_sum = sycl::reduce_over_group(sg, thread_sum, sycl::plus<float>());
-    if (sg_lid == 0) {
-      sycl::atomic_ref<
-          float,
-          sycl::memory_order::relaxed,
-          sycl::memory_scope::work_group,
-          sycl::access::address_space::local_space>(block_sum_[0])
-          .fetch_add(warp_sum);
-    }
+    // Fixed-order reduction (no float atomics) so repeated calls are bitwise identical.
+    const float warp_sum = sycl::reduce_over_group(sg, thread_sum, sycl::plus<float>());
+    if (sg_lid == 0) subgroup_sum_[sg_id] = warp_sum;
     item.barrier(sycl::access::fence_space::local_space);
 
-    const float inv_sum = (block_sum_[0] > 0.0f) ? (1.0f / block_sum_[0]) : 0.0f;
+    static_assert(kNumSubGroups == 32, "one partial sum per lane of a 32-wide sub-group");
+    const float block_sum = sycl::reduce_over_group(sg, subgroup_sum_[sg_lid], sycl::plus<float>());
+    const float inv_sum = (block_sum > 0.0f) ? (1.0f / block_sum) : 0.0f;
 
     using vec_out = vec_t<DType, kVecSize>;
     for (uint32_t i = tid; i < num_vec_elems; i += kWgSize) {
