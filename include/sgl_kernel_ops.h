@@ -128,6 +128,20 @@ at::Tensor weak_ref_tensor(const at::Tensor& tensor);
 namespace at::native::xpu {
 void rmsnorm(torch::Tensor& output, torch::Tensor& input, torch::Tensor& weight, double eps);
 void fused_add_rmsnorm(torch::Tensor input, torch::Tensor residual, torch::Tensor weight, double eps);
+void fused_norm_residual(
+    const torch::Tensor& branch,
+    const torch::Tensor& stream,
+    const torch::Tensor& pre_weight,
+    const torch::Tensor& alpha,
+    const torch::Tensor& beta,
+    const torch::Tensor& output,
+    const torch::Tensor& new_stream_out,
+    double post_eps,
+    double pre_eps,
+    const std::optional<torch::Tensor>& post_weight,
+    bool post_norm_is_input_scale,
+    bool pre_norm_bf16,
+    const std::optional<torch::Tensor>& router_out);
 void gemma_rmsnorm(torch::Tensor& output, torch::Tensor& input, torch::Tensor& weight, double eps);
 void gemma_fused_add_rmsnorm(torch::Tensor& input, torch::Tensor& residual, torch::Tensor& weight, double eps);
 void grouped_gemma_rmsnorm(
