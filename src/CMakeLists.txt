@@ -145,7 +145,7 @@ if(NOT USE_QSA)
     list(FILTER device_cpp EXCLUDE REGEX "/QSAPrepare\\.cpp$")
 endif()
 if(NOT USE_MOE)
-    list(FILTER device_cpp EXCLUDE REGEX "/(GroupGemm(Xe20|W4A16Xe20|W8A16Xe20)|MoE(Align|PrepareInputs|Sum|_fused_gate|_sum_reduce))\\.cpp$")
+    list(FILTER device_cpp EXCLUDE REGEX "/(GroupGemm(Xe20|W4A16Xe20|W8A16Xe20)|MoE(Align|PrepareInputs|RemapHiddenStates|Sum|_fused_gate|_sum_reduce))\\.cpp$")
     list(FILTER device_cpp EXCLUDE REGEX "/xe35/(GroupGemm|GroupGemmMxfp4W4A16|blockwise_moe_mxfp4|blockwise_moe_mxfp8)\\.cpp$")
 endif()
 
