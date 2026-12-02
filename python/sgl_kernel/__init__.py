@@ -94,6 +94,7 @@ from sgl_kernel.elementwise import (
     rmsnorm,
     silu_and_mul,
     silu_and_mul_clamp,
+    situ_and_mul,
     store_cache_xpu,
 )
 from sgl_kernel.flash_compress_4 import flash_compress4_decode, flash_compress4_prefill
