@@ -6,7 +6,9 @@ from enum import Enum
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 import torch
+import torch.distributed as dist
 
+from . import ccl
 from .deepklox_flag import use_deepklox_api
 from .deepklox_moe_act_quant import (
     deepklox_surface_elems,
@@ -713,12 +715,15 @@ def _deepklox_fused_moe(
     routed_scaling_factor: Optional[float],
     cache3: Optional[torch.Tensor] = None,
     gemm1_a: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    sp_handle: Optional[ccl.MoeDispatchHandle] = None,
     act_surface: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Both MoE GEMMs on deepklox from expert-grouped activations (bf16, or
     prequantized MXFP4 with its scales), then the weighted combine into out.
     gemm1_a, given instead of rep_a, is the first GEMM's quantized A and its
-    scale surface (gather_mxfp4_quant_deepklox), already cut to the routed rows."""
+    scale surface (gather_mxfp4_quant_deepklox), already cut to the routed rows.
+    With sp_handle, ccl owns the unpermute + reduce-scatter of its routes
+    (c_map and topk_weights are unused)."""
     assert (rep_a is None) != (gemm1_a is None)
     if gemm1_a is not None:
         rows = gemm1_a[0].shape[0]
@@ -732,6 +737,10 @@ def _deepklox_fused_moe(
             rep_a = rep_a[:rows]
     if rows == 0:
         # Every route went to another rank's experts.
+        if sp_handle is not None:
+            return ccl.unpermute_reducescatter_fusion(
+                out.new_empty((0, w2.shape[1])), sp_handle, output=out
+            )
         return out.zero_()
     if cache3 is not None:
         cache3 = cache3[:rows]
@@ -760,6 +769,8 @@ def _deepklox_fused_moe(
             cache1, activation, gemm1_alpha, gemm1_limit, swiglu_limit
         )
         _deepklox_grouped_gemm(cache3, cache2, w2, w2_scale, m_counts, quant)
+    if sp_handle is not None:
+        return ccl.unpermute_reducescatter_fusion(cache3, sp_handle, output=out)
     if out.device.type == "xpu" and use_triton_combine():
         moe_combine(cache3, out, c_map, topk_weights, routed_scaling_factor)
         return out
@@ -1525,6 +1536,10 @@ def fused_experts(
     gemm1_limit: Optional[float] = None,
     swiglu_limit: Optional[float] = None,
     a_mxfp4: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    sp_enabled: bool = False,
+    sp_group: Optional[dist.ProcessGroup] = None,
+    sp_buffer=None,
+    ep_size: int = 1,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -1625,11 +1640,29 @@ def fused_experts(
         function.
     - swiglu_limit (Optional[float]): Optional swiglu_limit for the swiglu activation
         function.
+    - sp_enabled (bool): Sequence parallelism over sp_group (default: the
+        default process group). hidden_states/topk_* are this rank's token
+        chunk, the same size on every rank; the result is this rank's chunk,
+        reduced over the group. Only the deepklox MXFP4 path supports it (see
+        cutlass_fused_experts_mxfp4); others raise RuntimeError.
+    - sp_group (Optional[ProcessGroup]): Group of sp_enabled.
+    - sp_buffer (Optional[deep_symm.moe_tp.SymmBuffer]): Legacy buffer override.
+        Normally ccl owns buffer allocation and backend selection for SP
+        dispatch/combine (see cutlass_fused_experts_mxfp4).
+    - ep_size (int): Actual expert-parallel size, supplied by the caller.
+        SP + EP is unsupported: sp_enabled=True with ep_size > 1 raises before
+        communication. SP requires the same expert ID namespace on every rank;
+        already-local IDs cannot reveal the EP size automatically.
 
     Returns:
     - torch.Tensor: The output tensor after applying the MoE layer.
     """
 
+    if sp_enabled and ep_size > 1:
+        raise RuntimeError(
+            "fused_experts: SP + EP is not supported; "
+            "gathered topk_ids must use the same expert IDs on every rank"
+        )
     assert (
         is_xe2_arch() or is_xe3_arch()
     ), "Current MoE is only supported on BMG (Xe2) or CRI (Xe3)"
@@ -1658,6 +1691,12 @@ def fused_experts(
             )
     if deepklox_quant is None:
         _reject_prepacked_on_native(w1, w2, "fused_experts")
+    if sp_enabled and deepklox_quant != "mxfp4":
+        raise RuntimeError(
+            "fused_experts: sp_enabled is only supported by the deepklox MXFP4 path "
+            "(USE_DEEPKLOX=1 on Xe3, use_mxfp4_w4a16, no bias, prepacked weights)"
+        )
+    assert not no_combine or not sp_enabled, "no_combine does not support SP"
     # Every other backend reads hidden_states, which may then hold dummy rows.
     assert (
         a_mxfp4 is None or deepklox_quant == "mxfp4"
@@ -1938,7 +1977,11 @@ def fused_experts(
                 topk_weights,
                 topk_ids,
                 output=out_hidden_states,
+                sp_enabled=sp_enabled,
+                sp_group=sp_group,
+                sp_buffer=sp_buffer,
                 a_mxfp4=a_mxfp4,
+                ep_size=ep_size,
                 **opts,
             )
         device = hidden_states.device
@@ -2757,7 +2800,9 @@ def cutlass_fused_experts_fp8(
 
 
 _MXFP4_BLOCK_SIZE = 32
-_MXFP4_W4A4_ROW_ALIGNMENT = 4  # grouped GEMM's scale-block row granularity (K/32 x round_up(M_e, 4))
+_MXFP4_W4A4_ROW_ALIGNMENT = (
+    4  # grouped GEMM's scale-block row granularity (K/32 x round_up(M_e, 4))
+)
 
 # Per-weight cache of the N-dense scale relayout _ndense_scale builds (see
 # below): expert weight scales are static after load, but without this
@@ -2787,7 +2832,9 @@ _MXFP4_W4A4_ROW_ALIGNMENT = 4  # grouped GEMM's scale-block row granularity (K/3
 # expert weight-scale parameters are loaded once and must be treated as
 # immutable for the serving process's lifetime; replacing one must use a new
 # tensor object, not a write into the old one.
-_mxfp4_w4a4_ndense_scale_cache: Dict[int, Tuple["weakref.ReferenceType", torch.Tensor]] = {}
+_mxfp4_w4a4_ndense_scale_cache: Dict[
+    int, Tuple["weakref.ReferenceType", torch.Tensor]
+] = {}
 
 
 def _mxfp4_w4a4_ndense_scale(scale: torch.Tensor) -> torch.Tensor:
@@ -2901,7 +2948,10 @@ def _mxfp4_w4a4_row_layout(topk_ids: torch.Tensor, num_experts: int, alignment: 
     unpadded_starts = torch.cumsum(counts, dim=0) - counts
     padded_starts = torch.cumsum(padded_counts, dim=0) - padded_counts
 
-    rank_in_expert = torch.arange(num_pairs, device=device, dtype=torch.int64) - unpadded_starts[sorted_ids]
+    rank_in_expert = (
+        torch.arange(num_pairs, device=device, dtype=torch.int64)
+        - unpadded_starts[sorted_ids]
+    )
     dst_rows = (padded_starts[sorted_ids] + rank_in_expert).to(torch.int64)
 
     # total_rows + 1: the extra row is the shared trash destination above.
@@ -2911,7 +2961,9 @@ def _mxfp4_w4a4_row_layout(topk_ids: torch.Tensor, num_experts: int, alignment: 
     perm_src = perm_src_ext[:total_rows]
 
     expanded_to_permuted = torch.empty(num_pairs, dtype=torch.int32, device=device)
-    mxfp4_moe_write_permutation_maps(order, dst_rows, perm_src, expanded_to_permuted, topk)
+    mxfp4_moe_write_permutation_maps(
+        order, dst_rows, perm_src, expanded_to_permuted, topk
+    )
 
     scale_map_ext = torch.empty((total_rows + 1, 2), dtype=torch.int32, device=device)
     scale_map_ext[:, 0] = torch.arange(total_rows + 1, device=device, dtype=torch.int32)
@@ -3031,9 +3083,18 @@ def _cutlass_fused_experts_mxfp4_w4a4_bias(
     c1 = torch.empty((total_rows, gate * n), dtype=gemm_dtype, device=device)
     mxfp4_blockwise_scaled_grouped_mm(
         c1,
-        empty_ptrs, empty_ptrs, empty_ptrs, empty_ptrs, empty_ptrs,
-        rep_a_q, w1_q_u8, rep_a1_scales, w1_scale_u8,
-        empty_ptrs, empty_ptrs, workspace,
+        empty_ptrs,
+        empty_ptrs,
+        empty_ptrs,
+        empty_ptrs,
+        empty_ptrs,
+        rep_a_q,
+        w1_q_u8,
+        rep_a1_scales,
+        w1_scale_u8,
+        empty_ptrs,
+        empty_ptrs,
+        workspace,
         rows_per_expert=rows_per_expert,
         bias=bias1_expanded,
     )
@@ -3051,9 +3112,18 @@ def _cutlass_fused_experts_mxfp4_w4a4_bias(
     c2 = torch.empty((total_rows, k), dtype=gemm_dtype, device=device)
     mxfp4_blockwise_scaled_grouped_mm(
         c2,
-        empty_ptrs, empty_ptrs, empty_ptrs, empty_ptrs, empty_ptrs,
-        intermediate_q, w2_q_u8, a2_scale, w2_scale_u8,
-        empty_ptrs, empty_ptrs, workspace,
+        empty_ptrs,
+        empty_ptrs,
+        empty_ptrs,
+        empty_ptrs,
+        empty_ptrs,
+        intermediate_q,
+        w2_q_u8,
+        a2_scale,
+        w2_scale_u8,
+        empty_ptrs,
+        empty_ptrs,
+        workspace,
         rows_per_expert=rows_per_expert,
         bias=bias2_expanded,
     )
@@ -3106,7 +3176,11 @@ def cutlass_fused_experts_mxfp4(
     gemm1_limit: Optional[float] = None,
     swiglu_limit: Optional[float] = None,
     routed_scaling_factor: Optional[float] = None,
+    sp_enabled: bool = False,
+    sp_group: Optional[dist.ProcessGroup] = None,
+    sp_buffer=None,
     a_mxfp4: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ep_size: int = 1,
     bias1: Optional[torch.Tensor] = None,
     bias2: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
@@ -3134,12 +3208,34 @@ def cutlass_fused_experts_mxfp4(
     expert-parallel routing (topk_ids must be non-negative); see that
     function for the exact constraints.
 
+    sp_enabled turns on sequence parallelism over sp_group (default: the
+    default process group): `a` and topk_* are this rank's token chunk (the
+    same size on every rank), the weights this rank's TP slice, and the result
+    this rank's [m, k] chunk, reduced over the group. On the deepklox path,
+    ccl gathers the MXFP4-quantized chunk and permutes it to expert order,
+    then unpermutes and reduce-scatters the output. ccl selects DeepSymm or
+    PyTorch and owns the shared buffers; sp_buffer is a legacy override.
+    Native GEMMs gather bf16/fp16 tokens before quantizing instead.
     With USE_DEEPKLOX=1 on Xe3 and bf16 `a`, and no bias1/bias2, the grouped
     GEMMs run on deepklox; the weights and scales must then be prepacked at
     load time with prepack_moe_weights_xe3 and prepack_moe_weight_scales_xe3.
     `a_mxfp4` is `a` already quantized by `quantize_mxfp4_rows` (deepklox
     only); `a` then only carries the shape and dtype and is never read.
+
+    Pass the actual expert-parallel size as ``ep_size``. SP + EP is unsupported
+    on both backends and raises before communication when ``ep_size > 1``.
+    SP requires shared expert IDs, not IDs mapped to each rank's local experts;
+    already-local IDs cannot reveal the EP size automatically.
     """
+    if sp_enabled and (bias1 is not None or bias2 is not None):
+        raise RuntimeError(
+            "cutlass_fused_experts_mxfp4: sp_enabled does not support bias1/bias2"
+        )
+    if sp_enabled and ep_size > 1:
+        raise RuntimeError(
+            "cutlass_fused_experts_mxfp4: SP + EP is not supported; "
+            "gathered topk_ids must use the same expert IDs on every rank"
+        )
     if bias1 is not None or bias2 is not None:
         assert a_mxfp4 is None, "bias1/bias2 and a_mxfp4 (deepklox) are not combinable"
         return _cutlass_fused_experts_mxfp4_w4a4_bias(
@@ -3198,6 +3294,75 @@ def cutlass_fused_experts_mxfp4(
             )
         w1_q, w2_q = w1_q.view(torch.uint8), w2_q.view(torch.uint8)
         w1_scale, w2_scale = w1_scale.view(torch.uint8), w2_scale.view(torch.uint8)
+
+    if sp_enabled:
+        group = sp_group if sp_group is not None else dist.group.WORLD
+        if deepklox_quant is None:
+            gathered = cutlass_fused_experts_mxfp4(
+                ccl.all_gather(a, group),
+                w1_q,
+                w2_q,
+                w1_scale,
+                w2_scale,
+                ccl.all_gather(topk_weights, group),
+                ccl.all_gather(topk_ids, group),
+                activation=activation,
+                gemm1_alpha=gemm1_alpha,
+                gemm1_limit=gemm1_limit,
+                swiglu_limit=swiglu_limit,
+                routed_scaling_factor=routed_scaling_factor,
+            )
+            if output is None:
+                output = torch.empty((m, k), dtype=out_dtype, device=device)
+            return ccl.reduce_scatter(output, gathered, group)
+        # The combine only applies the gathered weights, so scale them up front.
+        topk_weights = topk_weights.float()
+        if routed_scaling_factor is not None:
+            topk_weights = topk_weights * routed_scaling_factor
+        if a_mxfp4 is not None:
+            a_q, a_scale = a_mxfp4
+            assert a_q.shape == (m, k // 2)
+            assert a_scale.shape == (m, k // _MXFP4_BLOCK_SIZE)
+        else:
+            a_q, a_scale = sgl_per_token_group_quant_fp4(
+                a.contiguous(), group_size=_MXFP8_MXFP4_GROUP
+            )
+        # DeepSymm's permute kernels take packed MXFP4 only as float4_e2m1fn_x2.
+        a_q = a_q.view(torch.float4_e2m1fn_x2)
+        remapped, remapped_scale, handle = (
+            ccl.allgather_local_permute_fusion_with_scale(
+                hidden_shard=a_q,
+                topk_idx=topk_ids,
+                topk_weights=topk_weights,
+                num_experts=num_experts,
+                scale=a_scale.view(torch.float8_e8m0fnu),
+                group=group,
+                combine_reduce_type=out_dtype,
+                sp_buffer=sp_buffer,
+                ep_size=ep_size,
+            )
+        )
+        if output is None:
+            output = torch.empty((m, k), dtype=out_dtype, device=device)
+
+        return _deepklox_fused_moe(
+            (remapped.view(torch.uint8), remapped_scale),
+            w1_q,
+            w2_q,
+            w1_scale,
+            w2_scale,
+            deepklox_quant,
+            handle.rows_per_expert,
+            None,
+            None,
+            output,
+            activation,
+            gemm1_alpha,
+            gemm1_limit,
+            swiglu_limit,
+            None,
+            sp_handle=handle,
+        )
 
     a_map = torch.empty((topk_ids.numel(),), dtype=torch.int32, device=device)
     c_map = torch.empty((topk_ids.numel(),), dtype=torch.int32, device=device)
