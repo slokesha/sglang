@@ -2,7 +2,7 @@
 
 ``deepklox.moe_gemm`` reads its A operand as compact expert-grouped rows
 (``m_counts`` rows per expert) and its A scales as a per-expert MN-major
-surface in which every expert block is padded to 64 rows. The unfused path
+surface (geometry in ``deepklox_scale_layout``). The unfused path
 gets there in three launches per GEMM: a row producer (``scatter_tokens_to_experts``
 for the first GEMM, ``silu_and_mul(_clamp)`` for the second) writes bf16 rows,
 ``sgl_per_token_group_quant_fp4`` quantizes them with row-major scales, and
@@ -30,6 +30,8 @@ from typing import Optional, Tuple
 import torch
 import triton
 import triton.language as tl
+
+from .deepklox_scale_layout import deepklox_a_scale_layout, scale_a_max_elems
 
 # Off by default; a framework turns them on per model (sglang does for DeepSeek-V4.1
 # on XPU), so other models keep the unfused path.
@@ -66,7 +68,6 @@ def set_moe_no_host_sync(
 
 
 _GROUP = 32  # MXFP4 block
-_SCALE_ALIGN = 64  # deepklox A-scale surface: expert blocks padded to 64 rows
 _EPS = 1e-10  # the quantizer's absmax floor
 _LOG2E = 1.442695040888963
 _MAX_EXPERTS = 4096
@@ -195,6 +196,8 @@ def _mxfp4_surface_kernel(
     HAS_LIMIT: tl.constexpr,
     IS_BF16: tl.constexpr,
     E_BLOCK: tl.constexpr,
+    ROW_ALIGN: tl.constexpr,
+    ALIGN_ELEMS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     GROUPS: tl.constexpr,
     EPS: tl.constexpr,
@@ -209,8 +212,11 @@ def _mxfp4_surface_kernel(
     counts = tl.load(counts_ptr + experts, mask=experts < num_experts, other=0)
     counts = counts.to(tl.int64)
     ends = tl.cumsum(counts, 0)
-    padded = (counts + 63) // 64 * 64
-    padded_ends = tl.cumsum(padded, 0)
+    # Expert blocks of the A-scale surface (deepklox_scale_layout): padded rows
+    # each, NUM_GROUPS * padded entries rounded up to ALIGN_ELEMS.
+    padded = (counts + ROW_ALIGN - 1) // ROW_ALIGN * ROW_ALIGN
+    block_elems = (padded * NUM_GROUPS + ALIGN_ELEMS - 1) // ALIGN_ELEMS * ALIGN_ELEMS
+    block_ends = tl.cumsum(block_elems, 0)
     # Only blocks holding routed rows run: an upper-bound launch that keeps all
     # rows (see use_moe_no_host_sync) may use fewer programs, each striding
     # over the live blocks.
@@ -232,7 +238,7 @@ def _mxfp4_surface_kernel(
             counts,
             ends,
             padded,
-            padded_ends,
+            block_ends - block_elems,
             HIDDEN,
             SWIGLU,
             PREQUANT,
@@ -262,7 +268,7 @@ def _mxfp4_surface_block(
     counts,
     ends,
     padded,
-    padded_ends,
+    block_starts,
     HIDDEN: tl.constexpr,
     SWIGLU: tl.constexpr,
     PREQUANT: tl.constexpr,
@@ -277,7 +283,7 @@ def _mxfp4_surface_block(
     expert = tl.sum((ends[None, :] <= row[:, None]).to(tl.int32), axis=1)
     pick = experts[None, :] == expert[:, None]
     row_start = tl.sum(tl.where(pick, (ends - counts)[None, :], 0), axis=1)
-    block_start = tl.sum(tl.where(pick, (padded_ends - padded)[None, :], 0), axis=1)
+    block_start = tl.sum(tl.where(pick, block_starts[None, :], 0), axis=1)
     block_rows = tl.sum(tl.where(pick, padded[None, :], 0), axis=1)
     row_ok = (row < num_rows) & (expert < num_experts)
     group_ok = group < NUM_GROUPS
@@ -320,11 +326,11 @@ def _mxfp4_surface_block(
     q_offs = row.to(tl.int64)[:, None, None] * (HIDDEN // 2) + q_cols[None, :, :]
     tl.store(q_ptr + q_offs, packed, mask=ok)
 
-    # Surface entry of (row j of expert e, group k): 64-row padded block of e,
-    # NUM_GROUPS columns of block_rows each.
+    # Surface entry of (row j of expert e, group k): e's block, K-major over
+    # block_rows padded rows.
     j = row - row_start
     s_offs = (
-        block_start[:, None] * NUM_GROUPS
+        block_start[:, None]
         + group[None, :].to(tl.int64) * block_rows[:, None]
         + j[:, None]
     )
@@ -371,10 +377,10 @@ def _mxfp4_surface_values(
     return _mxfp4_quantize(val, BLOCK_M, GROUPS, EPS)
 
 
-def deepklox_surface_rows(num_rows: int, num_experts: int) -> int:
-    """Rows of the A-scale surface: the worst-case 64-row padding of
-    ``num_rows`` over ``num_experts`` blocks, as ``_deepklox_pack_a_scales``."""
-    return (num_rows + (_SCALE_ALIGN - 1) * num_experts) // _SCALE_ALIGN * _SCALE_ALIGN
+def deepklox_surface_elems(num_rows: int, num_experts: int, num_groups: int) -> int:
+    """Entries of the E8M0 A-scale surface for ``num_rows`` rows over
+    ``num_experts`` experts, as ``_deepklox_pack_a_scales`` sizes it."""
+    return scale_a_max_elems(num_rows, num_experts, num_groups, 1)
 
 
 def _launch(
@@ -404,7 +410,8 @@ def _launch(
 
     num_groups = hidden // _GROUP
     q = torch.empty((rows, hidden // 2), dtype=torch.uint8, device=x.device)
-    surface_len = num_groups * deepklox_surface_rows(rows, num_experts)
+    layout = deepklox_a_scale_layout()
+    surface_len = scale_a_max_elems(rows, num_experts, num_groups, 1, layout)
     if surface is None:
         surface = torch.zeros(surface_len, dtype=torch.uint8, device=x.device)
     else:
@@ -442,6 +449,8 @@ def _launch(
             # to compile ("failed to translate module to LLVM IR") at E_BLOCK=4
             # with the XPU Triton in cri_1126 (2, 8 and 16 compile).
             E_BLOCK=max(16, triton.next_power_of_2(num_experts)),
+            ROW_ALIGN=layout.row_align,
+            ALIGN_ELEMS=layout.align_elems(1),
             BLOCK_M=block_m,
             GROUPS=groups,
             EPS=_EPS,
@@ -466,7 +475,8 @@ def gather_mxfp4_quant_deepklox(
     rows. ``m_counts`` (int32 ``[E]``, device) are the rows per expert. Rows past
     ``sum(m_counts)`` are neither read nor written. Returns the packed E2M1 rows
     (uint8 ``[rows, hidden // 2]``) and the scale surface (float8_e8m0fnu
-    ``[1, hidden // 32 * surface_rows]``, padding entries zero), the operands
+    ``[1, deepklox_surface_elems(rows, E, hidden // 32)]``, padding entries
+    zero), the operands
     ``deepklox.moe_gemm`` takes as ``a`` and ``a_scale``. ``surface``, when
     given, is a zeroed uint8 buffer at least that long to write the scales into.
     """

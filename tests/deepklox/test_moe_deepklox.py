@@ -17,25 +17,64 @@ import sgl_kernel.moe as moe_mod
 import torch
 import torch.nn.functional as F
 
-SCALE_ALIGN = 64
+import sgl_kernel.deepklox_scale_layout as layout_mod
+
+SCALE_ALIGN = 64  # B-scale N padding (deepklox::moe::kScaleAlign)
+# (row_align, base_align_bytes) of the A-scale surface: deepklox #847 and later,
+# and the 64-row layout before it.
+A_LAYOUTS = {"current": (4, 64), "legacy": (64, 1)}
 
 
-def _reference_pack_a(a_scale: torch.Tensor, counts) -> torch.Tensor:
-    """A surface of deepklox.moe_scales.pack_moe_scales_xe3 (block path)."""
+@pytest.fixture(params=sorted(A_LAYOUTS))
+def a_layout(request):
+    layout = (
+        layout_mod.CURRENT_LAYOUT
+        if request.param == "current"
+        else layout_mod.LEGACY_LAYOUT
+    )
+    assert (layout.row_align, layout.base_align_bytes) == A_LAYOUTS[request.param]
+    layout_mod.set_deepklox_a_scale_layout(layout)
+    yield A_LAYOUTS[request.param]
+    layout_mod.set_deepklox_a_scale_layout(None)
+
+
+def _round_up(value, align):
+    return (value + align - 1) // align * align
+
+
+def _reference_pack_a(a_scale: torch.Tensor, counts, a_layout) -> torch.Tensor:
+    """A surface of deepklox.moe_scales.pack_moe_scales_xe3 (block path): per expert
+    round_up(count, row_align) rows, K-major, the block padded to base_align_bytes."""
+    row_align, base_align_bytes = a_layout
+    align_elems = max(1, base_align_bytes // a_scale.element_size())
     scale_k = a_scale.shape[1]
     blocks, offset = [], 0
     for count in counts:
-        padded = (count + SCALE_ALIGN - 1) // SCALE_ALIGN * SCALE_ALIGN
-        block = torch.zeros(scale_k, padded, dtype=a_scale.dtype)
-        block[:, :count] = a_scale[offset : offset + count].transpose(0, 1)
-        blocks.append(block.reshape(-1))
+        padded = _round_up(count, row_align)
+        block = torch.zeros(
+            _round_up(scale_k * padded, align_elems), dtype=a_scale.dtype
+        )
+        block[: scale_k * padded].view(scale_k, padded)[:, :count] = a_scale[
+            offset : offset + count
+        ].transpose(0, 1)
+        blocks.append(block)
         offset += count
     return torch.cat(blocks)
 
 
-def _reference_pack_a_tensor(a_scale: torch.Tensor, counts) -> torch.Tensor:
+def _reference_max_elems(rows, num_experts, scale_k, element_size, a_layout):
+    """moe_gemm's upper bound on the A surface (ScaleABlock::max_elems)."""
+    row_align, base_align_bytes = a_layout
+    if row_align == 64:  # legacy: whole 64-row multiples, rows + 63 E at most
+        return (rows + 63 * num_experts) // 64 * 64 * scale_k
+    align = base_align_bytes // element_size
+    n = (rows + (row_align - 1) * num_experts) * scale_k
+    return (n + (align - 1) * num_experts) // align * align
+
+
+def _reference_pack_a_tensor(a_scale: torch.Tensor, counts, a_layout) -> torch.Tensor:
     """A surface of pack_moe_scales_xe3's tensor path: each row's scale twice."""
-    return _reference_pack_a(a_scale.unsqueeze(1).expand(-1, 2), counts)
+    return _reference_pack_a(a_scale.unsqueeze(1).expand(-1, 2), counts, a_layout)
 
 
 def _reference_pack_b(b_scale: torch.Tensor) -> torch.Tensor:
@@ -51,11 +90,11 @@ def _reference_pack_b(b_scale: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.mark.parametrize(
-    "counts", [[0, 5, 64, 1], [130], [0, 0, 0], [63, 64, 65, 0, 1], [7] * 16]
+    "counts", [[0, 5, 64, 1], [130], [0, 0, 0], [63, 64, 65, 0, 1], [7] * 16, [1, 2, 3]]
 )
-@pytest.mark.parametrize("scale_k", [1, 4, 40])
+@pytest.mark.parametrize("scale_k", [1, 4, 40, 64, 160])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float8_e8m0fnu])
-def test_pack_a_scales_matches_deepklox_layout(counts, scale_k, dtype):
+def test_pack_a_scales_matches_deepklox_layout(counts, scale_k, dtype, a_layout):
     rows = sum(counts)
     a_scale = torch.rand(rows, scale_k).add_(0.5)
     a_scale = a_scale.to(dtype) if dtype != torch.float32 else a_scale
@@ -63,22 +102,22 @@ def test_pack_a_scales_matches_deepklox_layout(counts, scale_k, dtype):
 
     packed = moe_mod._deepklox_pack_a_scales(a_scale, m_counts)
 
-    expected = _reference_pack_a(
-        a_scale.view(torch.uint8) if dtype != torch.float32 else a_scale, counts
-    )
+    store = a_scale.view(torch.uint8) if dtype != torch.float32 else a_scale
+    expected = _reference_pack_a(store, counts, a_layout)
     got = packed.reshape(-1)
     got = got.view(torch.uint8) if dtype != torch.float32 else got
     assert packed.dim() == 2 and packed.shape[0] == 1
-    # moe_gemm's bounds check: a multiple of 64 * scale_k in
-    # [rows * scale_k, (rows + 63 * E) * scale_k].
-    assert got.numel() % (SCALE_ALIGN * scale_k) == 0
-    assert rows * scale_k <= got.numel() <= (rows + 63 * len(counts)) * scale_k
+    # moe_gemm sizes the surface by its worst case, whatever the counts.
+    max_elems = _reference_max_elems(
+        rows, len(counts), scale_k, store.element_size(), a_layout
+    )
+    assert got.numel() == max_elems >= expected.numel()
     assert torch.equal(got[: expected.numel()], expected)
     assert not got[expected.numel() :].any()
 
 
-@pytest.mark.parametrize("counts", [[0, 5, 64, 1], [130], [0, 0, 0]])
-def test_pack_a_scales_per_tensor(counts):
+@pytest.mark.parametrize("counts", [[0, 5, 64, 1], [130], [0, 0, 0], [1, 2, 3]])
+def test_pack_a_scales_per_tensor(counts, a_layout):
     rows = sum(counts)
     a_scale = torch.rand(rows).add_(0.5).to(torch.float8_e8m0fnu)
     m_counts = torch.tensor(counts, dtype=torch.int32)
@@ -87,11 +126,55 @@ def test_pack_a_scales_per_tensor(counts):
 
     # 1-D is the per-tensor tag moe_gemm reads.
     assert packed.dim() == 1 and packed.dtype == torch.float8_e8m0fnu
-    expected = _reference_pack_a_tensor(a_scale.view(torch.uint8), counts)
+    expected = _reference_pack_a_tensor(a_scale.view(torch.uint8), counts, a_layout)
     got = packed.view(torch.uint8)
-    assert 2 * rows <= got.numel() <= 2 * (rows + 63 * len(counts))
+    assert got.numel() == _reference_max_elems(rows, len(counts), 2, 1, a_layout)
     assert torch.equal(got[: expected.numel()], expected)
     assert not got[expected.numel() :].any()
+
+
+@pytest.mark.parametrize("m", [1, 3, 4, 5, 63, 64, 65, 2049])
+@pytest.mark.parametrize("scale_k", [1, 7, 64, 160])
+def test_pack_single_expert_a_scales(m, scale_k, a_layout):
+    """The dense (one-expert, uniform_m) surface: exactly one expert's block."""
+    a_scale = torch.randint(1, 255, (m, scale_k), dtype=torch.uint8)
+    got = layout_mod.pack_single_expert_a_scales(a_scale.view(torch.float8_e8m0fnu))
+    assert got.dim() == 2 and got.shape[0] == 1
+    assert torch.equal(
+        got.view(torch.uint8)[0], _reference_pack_a(a_scale, [m], a_layout)
+    )
+
+
+def test_layout_detected_from_installed_deepklox():
+    moe_scales = pytest.importorskip("deepklox.moe_scales")
+    layout_mod._detect_layout.cache_clear()
+    layout = layout_mod.deepklox_a_scale_layout()
+    if hasattr(moe_scales, "XE3_SCALE_ALIGN_A"):
+        assert not layout.legacy
+        assert layout.row_align == moe_scales.XE3_SCALE_ALIGN_A
+        assert layout.base_align_bytes == moe_scales.XE3_SCALE_BASE_ALIGN_BYTES
+    else:
+        assert layout == layout_mod.LEGACY_LAYOUT
+
+
+def test_geometry_matches_installed_deepklox():
+    """Block and surface sizes agree with deepklox's own (#847 and later), so a
+    later deepklox that changes the formulas, not just the constants, fails here."""
+    moe_scales = pytest.importorskip("deepklox.moe_scales")
+    if not hasattr(moe_scales, "scale_a_max_elems"):
+        pytest.skip("deepklox predates #847")
+    layout_mod._detect_layout.cache_clear()
+    for elem_size in (1, 4):
+        for m in (0, 1, 3, 4, 5, 63, 64, 65, 2049):
+            for scale_k in (1, 2, 7, 64, 160):
+                assert layout_mod.scale_a_block_elems(
+                    m, scale_k, elem_size
+                ) == moe_scales.scale_a_block_elems(m, scale_k, elem_size)
+        for rows, experts in ((0, 1), (1, 1), (7, 3), (120, 32), (6600, 384)):
+            for scale_k in (1, 2, 64, 160):
+                assert layout_mod.scale_a_max_elems(
+                    rows, experts, scale_k, elem_size
+                ) == moe_scales.scale_a_max_elems(rows, experts, scale_k, elem_size)
 
 
 def test_pack_b_scales_per_tensor():
@@ -121,6 +204,7 @@ def test_pack_matches_installed_deepklox():
     )
     got_a = moe_mod._deepklox_pack_a_scales(a_scale, m_counts).reshape(-1)
     assert torch.equal(got_a[: expected_a.numel()], expected_a.reshape(-1))
+    assert not got_a[expected_a.numel() :].any()
     assert torch.equal(moe_mod.prepack_moe_weight_scales_xe3(b_scale), expected_b)
 
     # MXFP8: E8M0 group-32 grids.
@@ -136,6 +220,7 @@ def test_pack_matches_installed_deepklox():
     )
     got_a = u8(moe_mod._deepklox_pack_a_scales(a_mx, m_counts)).reshape(-1)
     assert torch.equal(got_a[: expected_a.numel()], u8(expected_a).reshape(-1))
+    assert not got_a[expected_a.numel() :].any()
     assert torch.equal(u8(moe_mod.prepack_moe_weight_scales_xe3(b_mx)), u8(expected_b))
 
     # Per-tensor: one E8M0 scale per row and per expert.
@@ -257,7 +342,10 @@ def test_mxfp4_k_tail_dispatch_uses_generic_moe_gemm(monkeypatch):
     assert captured["args"][0] is a_quant
     assert captured["args"][1].dtype == torch.uint8
     assert captured["b_scale"].dtype == torch.float8_e8m0fnu
-    expected = _reference_pack_a(a_scale, counts.tolist())
+    layout = layout_mod.deepklox_a_scale_layout()
+    expected = _reference_pack_a(
+        a_scale, counts.tolist(), (layout.row_align, layout.base_align_bytes)
+    )
     actual = captured["a_scale"].view(torch.uint8).reshape(-1)
     assert torch.equal(actual[: expected.numel()], expected)
 
@@ -584,6 +672,29 @@ def _cosine(a: torch.Tensor, b: torch.Tensor) -> float:
     return F.cosine_similarity(a.flatten().float(), b.flatten().float(), dim=0).item()
 
 
+# Fused vs unfused SwiGLU + MXFP4 quant of the second GEMM's input. The two differ
+# only in the sigmoid (a few fp32 ulps), which occasionally moves an intermediate
+# value across an E2M1 rounding midpoint: that input moves by one E2M1 step, at most
+# 2 of the group's max 6, i.e. 1/3 of its group's magnitude, and the flips are
+# unbiased. So the outputs differ elementwise by a fraction of max|out| while their
+# norms agree. Observed on CRI over the fused-quant sweeps: max|diff| <= 0.13
+# max|out|, | |fused| / |unfused| - 1 | <= 4e-4. A scale off by one exponent
+# (x2) on any expert's rows gives >= 0.43 max|out| and >= 0.10 in the norm ratio,
+# and x2 everywhere a norm ratio of 2 (cosine alone does not see that).
+_FUSED_ACT_MAX_ABS_FRAC = 0.25
+_FUSED_ACT_NORM_RTOL = 0.01
+
+
+def _assert_fused_act_close(fused: torch.Tensor, unfused: torch.Tensor) -> None:
+    f, u = fused.cpu().float(), unfused.cpu().float()
+    max_abs = (f - u).abs().max().item()
+    scale = u.abs().max().item()
+    assert max_abs <= _FUSED_ACT_MAX_ABS_FRAC * scale, (max_abs, scale)
+    norm_ratio = (f.norm() / u.norm()).item()
+    assert abs(norm_ratio - 1) <= _FUSED_ACT_NORM_RTOL, norm_ratio
+    assert _cosine(f, u) > 0.999
+
+
 @requires_deepklox
 @pytest.mark.parametrize("num_tokens,topk,E", [(1, 1, 4), (37, 2, 8)])
 def test_fused_experts_fp8_block(monkeypatch, num_tokens, topk, E):
@@ -839,7 +950,156 @@ def test_fused_experts_mxfp4_fused_quant(
     unfused, fused = run(False), run(True)
     if not act:
         assert torch.equal(fused, unfused)
-    assert _cosine(fused.cpu(), unfused.cpu().float()) > 0.999
+    else:
+        _assert_fused_act_close(fused, unfused)
+
+
+def _decode_routing(num_tokens, topk, num_experts, ep, seed):
+    """Softmax top-k routing; under EP this rank owns a quarter of the experts and
+    the other ranks' ids are -1, so most experts get no rows."""
+    g = torch.Generator().manual_seed(seed)
+    logits = torch.randn(num_tokens, num_experts, generator=g)
+    topk_w, topk_ids = torch.topk(torch.softmax(logits, -1), topk)
+    if ep:
+        topk_ids = torch.where(topk_ids < num_experts // 4, topk_ids, -1)
+    return topk_w, topk_ids.int()
+
+
+def _mxfp4_moe_weights(num_experts, intermediate, seed):
+    torch.manual_seed(seed)
+    w1_q, w1_s, _ = _mxfp4_quant(torch.randn(num_experts, 2 * intermediate, H) * 0.05)
+    w2_q, w2_s, _ = _mxfp4_quant(torch.randn(num_experts, H, intermediate) * 0.05)
+    return (
+        *_prepacked(w1_q, w2_q),
+        moe_mod.prepack_moe_weight_scales_xe3(w1_s.xpu()),
+        moe_mod.prepack_moe_weight_scales_xe3(w2_s.xpu()),
+    )
+
+
+@requires_deepklox
+@pytest.mark.parametrize("ep", [False, True])
+@pytest.mark.parametrize("act", [False, True])
+# Decode / speculative-verify sizes (1 and 4 requests, 20 requests x 6 tokens),
+# which keep every row because they are small, and one call past
+# _DEEPKLOX_TRIM_MIN_ROWS that keeps every row only under set_moe_no_host_sync.
+@pytest.mark.parametrize(
+    "num_tokens,no_host_sync", [(1, False), (4, False), (120, False), (1100, True)]
+)
+def test_fused_experts_mxfp4_keep_all_rows(
+    monkeypatch, ep, act, num_tokens, no_host_sync
+):
+    """When every expert-grouped row is kept, the fused producers write the A-scale
+    surfaces carved from _zeroed_moe_scratch, sized for all topk rows over every
+    expert in the installed deepklox's layout (deepklox_surface_elems), with most
+    experts empty under EP. moe_gemm reads them; the result equals the unfused
+    path, which packs its own surfaces (bit for bit when only the gather is fused)."""
+    from sgl_kernel import deepklox_moe_act_quant
+
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
+    topk, num_experts, intermediate = 6, 32, 256
+    w1, w2, s1, s2 = _mxfp4_moe_weights(num_experts, intermediate, seed=0)
+    x = torch.randn(num_tokens, H, dtype=torch.bfloat16).xpu() * 0.5
+    topk_w, topk_ids = _decode_routing(num_tokens, topk, num_experts, ep, seed=1)
+    assert no_host_sync == (num_tokens * topk >= moe_mod._DEEPKLOX_TRIM_MIN_ROWS)
+    monkeypatch.setattr(deepklox_moe_act_quant, "_no_host_sync", no_host_sync)
+    monkeypatch.setattr(
+        deepklox_moe_act_quant,
+        "_surface_programs",
+        deepklox_moe_act_quant.DEFAULT_SURFACE_PROGRAMS if no_host_sync else 0,
+    )
+
+    def run(fused):
+        monkeypatch.setattr(deepklox_moe_act_quant, "_fused_act_quant", fused and act)
+        monkeypatch.setattr(deepklox_moe_act_quant, "_fused_gather_quant", fused)
+        return moe_mod.fused_experts(
+            x,
+            w1,
+            w2,
+            topk_w.xpu(),
+            topk_ids.xpu(),
+            use_mxfp4_w4a16=True,
+            w1_scale=s1,
+            w2_scale=s2,
+        )
+
+    unfused, fused = run(False), run(True)
+    if not act:
+        assert torch.equal(fused, unfused)
+    elif not unfused.any():  # EP with no local route: both paths leave zeros
+        assert not fused.any()
+    else:
+        _assert_fused_act_close(fused, unfused)
+
+
+@requires_deepklox
+@pytest.mark.parametrize("ep", [False, True])
+def test_fused_experts_mxfp4_fused_quant_graph_replay(monkeypatch, ep):
+    """Decode under XPU graph capture (as DSpark runs it): the scratch, including
+    the A-scale surfaces, is allocated once at capture from the static shapes and
+    has to fit every routing replayed into it. Replays with new routings, one of
+    them piling every row onto topk experts, equal eager calls bit for bit."""
+    from sgl_kernel import deepklox_moe_act_quant
+
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
+    monkeypatch.setattr(deepklox_moe_act_quant, "_fused_act_quant", True)
+    monkeypatch.setattr(deepklox_moe_act_quant, "_fused_gather_quant", True)
+    num_tokens, topk, num_experts, intermediate = 120, 6, 32, 256
+    w1, w2, s1, s2 = _mxfp4_moe_weights(num_experts, intermediate, seed=0)
+
+    inputs = []
+    for seed in range(3):
+        topk_w, topk_ids = _decode_routing(num_tokens, topk, num_experts, ep, seed)
+        inputs.append((torch.randn(num_tokens, H) * 0.5, topk_w, topk_ids))
+    skewed = torch.arange(topk, dtype=torch.int32).repeat(num_tokens, 1)
+    inputs.append(
+        (
+            torch.randn(num_tokens, H) * 0.5,
+            torch.full((num_tokens, topk), 1 / topk),
+            skewed,
+        )
+    )
+
+    x = torch.empty(num_tokens, H, dtype=torch.bfloat16, device="xpu")
+    topk_w_buf = torch.empty(num_tokens, topk, dtype=torch.float32, device="xpu")
+    topk_ids_buf = torch.empty(num_tokens, topk, dtype=torch.int32, device="xpu")
+
+    def load(i):
+        xi, wi, ids = inputs[i]
+        x.copy_(xi.to(torch.bfloat16))
+        topk_w_buf.copy_(wi)
+        topk_ids_buf.copy_(ids)
+
+    def run():
+        return moe_mod.fused_experts(
+            x,
+            w1,
+            w2,
+            topk_w_buf,
+            topk_ids_buf,
+            use_mxfp4_w4a16=True,
+            w1_scale=s1,
+            w2_scale=s2,
+        )
+
+    eager = []
+    for i in range(len(inputs)):
+        load(i)
+        eager.append(run().clone())
+    torch.xpu.synchronize()
+
+    load(0)
+    for _ in range(3):
+        run()
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        out = run()
+    for i in range(len(inputs)):
+        load(i)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.xpu.synchronize()
+        assert torch.equal(out, eager[i]), f"routing {i}"
 
 
 @requires_deepklox
@@ -1139,7 +1399,7 @@ def _as_bytes(t: torch.Tensor) -> torch.Tensor:
     ],
 )
 @pytest.mark.parametrize("kind", ["fp8_block", "mxfp8", "mxfp4", "fp8_tensor"])
-def test_pack_kernel_matches_reference(kind, counts):
+def test_pack_kernel_matches_reference(kind, counts, a_layout):
     # The XPU packer kernel against the CPU packer, which the tests above pin
     # to deepklox's own; torch-op packing gave wrong surfaces this large on CRI.
     torch.manual_seed(0)

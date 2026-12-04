@@ -16,26 +16,43 @@
 
 namespace {
 
-constexpr int kScaleAlign = 64;  // cutlass::moe::kScaleAlign
 constexpr int kPackWorkGroup = 256;
 constexpr int kMaxExperts = 4096;
 
-// Fills deepklox's dynamic-M A-scale surface. Expert e owns
-// scale_k * round_up(m_counts[e], 64) entries in which (row j, k) sits at
-// j + k * padded_e; padding and the tail past the last expert are zero. Every
-// work-group scans the counts into local memory, then each work-item writes
-// one surface entry, gathered from its (expert, row, k) source.
+// Fills deepklox's dynamic-M A-scale surface (python/sgl_kernel/deepklox_scale_layout.py).
+// Expert e owns round_up(round_up(m_counts[e], row_align) * scale_k, align_elems)
+// entries in which (row j, k) sits at j + k * round_up(m_counts[e], row_align);
+// padding and the tail past the last expert are zero. Every work-group scans the
+// counts into local memory, then each work-item writes one surface entry,
+// gathered from its (expert, row, k) source.
 template <typename T>
 struct PackAScalesKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
   PackAScalesKernel(
-      const T* src, const int32_t* counts, T* surface, int64_t surface_len, int num_experts, int scale_k, int src_k)
+      const T* src,
+      const int32_t* counts,
+      T* surface,
+      int64_t surface_len,
+      int num_experts,
+      int scale_k,
+      int src_k,
+      int64_t row_align,
+      int64_t align_elems)
       : src_(src),
         counts_(counts),
         surface_(surface),
         surface_len_(surface_len),
         num_experts_(num_experts),
         scale_k_(scale_k),
-        src_k_(src_k) {}
+        src_k_(src_k),
+        row_align_(row_align),
+        align_elems_(align_elems) {}
+
+  int64_t padded_rows(int64_t count) const {
+    return (count + row_align_ - 1) / row_align_ * row_align_;
+  }
+  int64_t block_elems(int64_t count) const {
+    return (padded_rows(count) * scale_k_ + align_elems_ - 1) / align_elems_ * align_elems_;
+  }
 
   void sycl_ker_config_convention(sycl::handler& cgh) {
     block_end_ = sycl::local_accessor<int64_t, 1>(num_experts_, cgh);
@@ -46,18 +63,18 @@ struct PackAScalesKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
     auto group = item.get_group();
     const int lid = item.get_local_id(0);
     const int wg = item.get_local_range(0);
-    int64_t padded_carry = 0, row_carry = 0;
+    int64_t block_carry = 0, row_carry = 0;
     for (int base = 0; base < num_experts_; base += wg) {
       const int e = base + lid;
       const int64_t count = e < num_experts_ ? counts_[e] : 0;
-      const int64_t padded = (count + kScaleAlign - 1) / kScaleAlign * kScaleAlign;
-      const int64_t padded_incl = sycl::inclusive_scan_over_group(group, padded, sycl::plus<int64_t>());
+      const int64_t block = e < num_experts_ ? block_elems(count) : 0;
+      const int64_t block_incl = sycl::inclusive_scan_over_group(group, block, sycl::plus<int64_t>());
       const int64_t row_excl = sycl::exclusive_scan_over_group(group, count, sycl::plus<int64_t>());
       if (e < num_experts_) {
-        block_end_[e] = padded_carry + padded_incl;  // in padded rows
+        block_end_[e] = block_carry + block_incl;  // in surface entries
         row_start_[e] = row_carry + row_excl;
       }
-      padded_carry += sycl::reduce_over_group(group, padded, sycl::plus<int64_t>());
+      block_carry += sycl::reduce_over_group(group, block, sycl::plus<int64_t>());
       row_carry += sycl::reduce_over_group(group, count, sycl::plus<int64_t>());
     }
     sycl::group_barrier(group);
@@ -68,18 +85,20 @@ struct PackAScalesKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
     int lo = 0, hi = num_experts_;
     while (lo < hi) {
       const int mid = (lo + hi) / 2;
-      if (block_end_[mid] * scale_k_ > pos)
+      if (block_end_[mid] > pos)
         hi = mid;
       else
         lo = mid + 1;
     }
     T value = T(0);
     if (lo < num_experts_) {
-      const int64_t padded = (static_cast<int64_t>(counts_[lo]) + kScaleAlign - 1) / kScaleAlign * kScaleAlign;
-      const int64_t local = pos - (block_end_[lo] - padded) * scale_k_;
+      const int64_t count = counts_[lo];
+      const int64_t padded = padded_rows(count);
+      const int64_t local = pos - (block_end_[lo] - block_elems(count));
       const int64_t k = local / padded;
       const int64_t j = local % padded;
-      if (j < counts_[lo]) value = src_[(row_start_[lo] + j) * src_k_ + (src_k_ == 1 ? 0 : k)];
+      // k >= scale_k: the block's tail padding up to align_elems.
+      if (j < count && k < scale_k_) value = src_[(row_start_[lo] + j) * src_k_ + (src_k_ == 1 ? 0 : k)];
     }
     surface_[pos] = value;
   }
@@ -91,6 +110,8 @@ struct PackAScalesKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
   int num_experts_;
   int scale_k_;
   int src_k_;
+  int64_t row_align_;
+  int64_t align_elems_;
   sycl::local_accessor<int64_t, 1> block_end_;
   sycl::local_accessor<int64_t, 1> row_start_;
 };
@@ -135,8 +156,11 @@ SGL_KERNEL_EXPORT void deepklox_pack_a_scales(
     const torch::Tensor& a_scale,   // [rows, src_k] or [rows]; 1- or 4-byte elements
     const torch::Tensor& m_counts,  // [num_experts] int32, device
     int64_t scale_k,                // stored entries per row in the surface
+    int64_t row_align,              // rows of each expert block are padded to this
+    int64_t align_elems,            // each expert block's size is padded to this many entries
     torch::Tensor& surface)         // [surface_len], same element size as a_scale
 {
+  TORCH_CHECK(row_align > 0 && align_elems > 0, "row_align and align_elems must be positive");
   TORCH_CHECK(a_scale.is_contiguous() && surface.is_contiguous(), "a_scale and surface must be contiguous");
   TORCH_CHECK(m_counts.scalar_type() == at::kInt && m_counts.dim() == 1 && m_counts.is_contiguous());
   TORCH_CHECK(a_scale.element_size() == surface.element_size(), "a_scale and surface element sizes differ");
@@ -160,7 +184,9 @@ SGL_KERNEL_EXPORT void deepklox_pack_a_scales(
         surface_len,
         num_experts,
         scale_k,
-        src_k);
+        src_k,
+        row_align,
+        align_elems);
     sycl_kernel_submit(global, local, queue, kernel);
   } else {
     TORCH_CHECK(a_scale.element_size() == 4, "a_scale must have 1- or 4-byte elements");
@@ -171,7 +197,9 @@ SGL_KERNEL_EXPORT void deepklox_pack_a_scales(
         surface_len,
         num_experts,
         scale_k,
-        src_k);
+        src_k,
+        row_align,
+        align_elems);
     sycl_kernel_submit(global, local, queue, kernel);
   }
 }

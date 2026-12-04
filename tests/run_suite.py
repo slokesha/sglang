@@ -74,6 +74,7 @@ suites = {
         TestFile("test_deepklox_moe_act_quant.py"),
         TestFile("test_moe_combine_triton.py"),
         TestFile("test_mxfp8_act_quant.py"),
+        TestFile("test_mxfp8_linear.py"),
         TestFile("test_fp8_reduce_scatter.py"),
         TestFile("deepklox/test_deepklox_mla_fp8_direct_prefill.py"),
         TestFile("test_silu_and_mul_clamp.py"),

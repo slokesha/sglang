@@ -7,9 +7,10 @@ Runs on XPU, or on CPU under TRITON_INTERPRET=1."""
 import os
 
 import pytest
+import sgl_kernel.deepklox_scale_layout as layout_mod
 import torch
 from sgl_kernel.deepklox_moe_act_quant import (
-    deepklox_surface_rows,
+    deepklox_surface_elems,
     gather_mxfp4_quant_deepklox,
     gather_prequant_mxfp4_deepklox,
     quantize_mxfp4_rows,
@@ -22,6 +23,21 @@ elif os.environ.get("TRITON_INTERPRET") == "1":
     DEVICE = "cpu"
 else:
     pytest.skip("needs XPU or TRITON_INTERPRET=1", allow_module_level=True)
+
+
+@pytest.fixture(autouse=True, params=["current", "legacy"])
+def a_layout(request):
+    """Every test runs on the A-scale layout of deepklox #847 and later (rows
+    padded to 4, 64-byte aligned blocks) and on the 64-row one before it."""
+    layout = (
+        layout_mod.CURRENT_LAYOUT
+        if request.param == "current"
+        else layout_mod.LEGACY_LAYOUT
+    )
+    layout_mod.set_deepklox_a_scale_layout(layout)
+    yield layout
+    layout_mod.set_deepklox_a_scale_layout(None)
+
 
 # A gate this large saturates the sigmoid to exactly 1.0 in fp32 on any
 # backend, so silu(gate) * up is gate * up and the exact tests below do not
@@ -75,20 +91,23 @@ _LADDER = [
 
 
 def _surface(scales, counts):
-    """deepklox A-scale surface, entry by entry: expert e's block of
-    G * padded_e entries starts at G * (padded rows before e); (j, k) sits at
-    j + k * padded_e; everything else is zero."""
+    """deepklox A-scale surface, entry by entry: expert e's block holds
+    G * padded_e entries (padded_e = c_e rounded up to the row alignment), rounded
+    up to the block alignment; (j, k) sits at j + k * padded_e; everything else
+    is zero."""
+    layout = layout_mod.deepklox_a_scale_layout()
     rows, groups = scales.shape
     out = torch.zeros(
-        groups * deepklox_surface_rows(rows, len(counts)), dtype=torch.uint8
+        deepklox_surface_elems(rows, len(counts), groups), dtype=torch.uint8
     )
-    row, block = 0, 0
+    align = layout.align_elems(1)
+    row, start = 0, 0
     for c in counts:
-        padded = (c + 63) // 64 * 64
+        padded = -(-c // layout.row_align) * layout.row_align
         for j in range(c):
             for k in range(groups):
-                out[groups * block + k * padded + j] = scales[row + j, k]
-        row, block = row + c, block + padded
+                out[start + k * padded + j] = scales[row + j, k]
+        row, start = row + c, start + -(-groups * padded // align) * align
     return out
 
 
@@ -467,8 +486,8 @@ def test_no_host_sync_keeps_all_rows(monkeypatch):
     monkeypatch.setattr(act_quant, "_no_host_sync", True)
     assert _routed_rows(m_counts, num_rows) == num_rows
     a_surface, act_surface = scratch()[3:]
-    assert a_surface.numel() == 64 // 32 * deepklox_surface_rows(num_rows, 3)
-    assert act_surface.numel() == 32 // 32 * deepklox_surface_rows(num_rows, 3)
+    assert a_surface.numel() == deepklox_surface_elems(num_rows, 3, 64 // 32)
+    assert act_surface.numel() == deepklox_surface_elems(num_rows, 3, 32 // 32)
 
 
 def test_set_flags():

@@ -9,13 +9,19 @@ import torch
 
 from .deepklox_flag import use_deepklox_api
 from .deepklox_moe_act_quant import (
-    deepklox_surface_rows,
+    deepklox_surface_elems,
     gather_mxfp4_quant_deepklox,
     gather_prequant_mxfp4_deepklox,
     swiglu_mxfp4_quant_deepklox,
     use_fused_act_quant,
     use_fused_gather_quant,
     use_moe_no_host_sync,
+)
+from .deepklox_scale_layout import (
+    deepklox_a_scale_layout,
+    scale_a_block_elems,
+    scale_a_max_elems,
+    scale_a_rows,
 )
 from .deepklox_utils import import_deepklox
 from .gemm import sgl_per_token_group_quant_8bit, sgl_per_token_group_quant_fp4
@@ -62,7 +68,9 @@ _MOE_BIASED_TOPK_SCORING_MAP = {
 _FP8_E4M3_MAX = 448.0
 _FP8_BLOCK = 128  # deepklox fp8_block_moe: 1x128 A groups, 128x128 B blocks.
 _MXFP8_MXFP4_GROUP = 32  # MXFP8 and MXFP4 use 1x32 groups on A and B.
-_DEEPKLOX_SCALE_ALIGN = 64  # cutlass::moe::kScaleAlign
+# B-scale N padding per expert (deepklox::moe::kScaleAlign). The A-scale geometry
+# lives in deepklox_scale_layout.
+_DEEPKLOX_SCALE_ALIGN = 64
 _DEEPKLOX_TENSOR_SCALE_K = 2  # cutlass::moe::kTensorScaleK
 _DEEPKLOX_TENSOR_PADDED_N = 64  # cutlass::moe::kTensorPaddedScaleN
 _DEEPKLOX_DIM_ALIGN = 32  # moe_gemm requires N % 32 == 0 and K % 32 == 0.
@@ -409,14 +417,12 @@ def _deepklox_pack_a_scales(a_scale: torch.Tensor, m_counts: torch.Tensor):
     """Pack the A scales into deepklox's A surface on the device.
 
     a_scale is [rows, scale_k] for the group-scaled kinds or [rows] for
-    per-tensor FP8, rows grouped by expert in m_counts order. Expert e owns a
-    block of scale_k * padded_e entries (padded_e = m_counts[e] rounded up to
-    64) in which (row j, k) sits at j + k * padded_e; per-tensor stores each
-    row's scale twice (scale_k = 2). The surface is sized for the worst-case
-    padding, rows + 63 * E (rounded down to 64), so its size does not depend
-    on the counts; moe_gemm only bounds-checks the size and reads each
-    expert's block from the device counts. Its rank tells moe_gemm the scale
-    kind: 1-D for per-tensor, 2-D otherwise.
+    per-tensor FP8, rows grouped by expert in m_counts order; per-tensor stores
+    each row's scale twice (scale_k = 2). The block geometry is
+    deepklox_scale_layout's. The surface has scale_a_max_elems entries, so its
+    size does not depend on the counts; moe_gemm only bounds-checks the size
+    and reads each expert's block from the device counts. Its rank tells
+    moe_gemm the scale kind: 1-D for per-tensor, 2-D otherwise.
 
     On XPU this is one kernel launch (deepklox_pack_a_scales); the torch-op
     path below is the CPU reference the tests check against deepklox's packer.
@@ -425,42 +431,44 @@ def _deepklox_pack_a_scales(a_scale: torch.Tensor, m_counts: torch.Tensor):
     rows = a_scale.shape[0]
     scale_k = _DEEPKLOX_TENSOR_SCALE_K if per_tensor else a_scale.shape[1]
     num_experts = m_counts.numel()
-    surface_rows = (
-        (rows + (_DEEPKLOX_SCALE_ALIGN - 1) * num_experts)
-        // _DEEPKLOX_SCALE_ALIGN
-        * _DEEPKLOX_SCALE_ALIGN
-    )
+    layout = deepklox_a_scale_layout()
+    element_size = a_scale.element_size()
+    surface_len = scale_a_max_elems(rows, num_experts, scale_k, element_size, layout)
     if a_scale.device.type == "xpu":
-        src = a_scale.view(torch.uint8) if a_scale.element_size() == 1 else a_scale
-        surface = torch.empty(
-            scale_k * surface_rows, dtype=src.dtype, device=a_scale.device
-        )
+        src = a_scale.view(torch.uint8) if element_size == 1 else a_scale
+        surface = torch.empty(surface_len, dtype=src.dtype, device=a_scale.device)
         torch.ops.sgl_kernel.deepklox_pack_a_scales.default(
-            src.contiguous(), m_counts.to(torch.int32), scale_k, surface
+            src.contiguous(),
+            m_counts.to(torch.int32),
+            scale_k,
+            layout.row_align,
+            layout.align_elems(element_size),
+            surface,
         )
         surface = surface.view(a_scale.dtype)
         return surface if per_tensor else surface.unsqueeze(0)
     if per_tensor:
         a_scale = a_scale.unsqueeze(1).expand(-1, _DEEPKLOX_TENSOR_SCALE_K)
-    store = a_scale.view(torch.uint8) if a_scale.element_size() == 1 else a_scale
+    store = a_scale.view(torch.uint8) if element_size == 1 else a_scale
     device = a_scale.device
     if not rows:
-        surface = torch.zeros(scale_k * surface_rows, dtype=store.dtype, device=device)
+        surface = torch.zeros(surface_len, dtype=store.dtype, device=device)
     else:
         # Gather each surface entry from its (expert, row, k) source, so the only
         # write is the contiguous surface.
         counts = m_counts.to(torch.int64)
-        padded = (counts + _DEEPKLOX_SCALE_ALIGN - 1) // _DEEPKLOX_SCALE_ALIGN
-        padded = padded * _DEEPKLOX_SCALE_ALIGN
-        block_end = scale_k * torch.cumsum(padded, 0)
-        pos = torch.arange(scale_k * surface_rows, device=device)
+        padded = scale_a_rows(counts, layout)
+        block = scale_a_block_elems(counts, scale_k, element_size, layout)
+        block_end = torch.cumsum(block, 0)
+        pos = torch.arange(surface_len, device=device)
         # Empty experts own no entries; positions past the last block are padding.
         expert = torch.searchsorted(block_end, pos, right=True)
         e = expert.clamp(max=num_experts - 1)
-        local = pos - (block_end - scale_k * padded).index_select(0, e)
+        local = pos - (block_end - block).index_select(0, e)
         stride = padded.index_select(0, e).clamp(min=1)
         k, j = local // stride, local % stride
-        valid = (expert < num_experts) & (j < counts.index_select(0, e))
+        # k >= scale_k: the block's tail padding up to the byte alignment.
+        valid = (expert < num_experts) & (j < counts.index_select(0, e)) & (k < scale_k)
         row = (torch.cumsum(counts, 0) - counts).index_select(0, e) + j
         src = row.clamp(max=rows - 1) * scale_k + k.clamp(max=scale_k - 1)
         surface = store.reshape(-1).index_select(0, src)
@@ -667,12 +675,11 @@ def _zeroed_moe_scratch(
     # Rows are trimmed to the routed count only on large eager calls (_routed_rows),
     # where sizing the surfaces for every row would zero far more than is used.
     keep_all_rows = _keep_all_rows(num_rows, device)
-    surface_rows = deepklox_surface_rows(num_rows, num_experts)
     sizes = [num_experts * 7 * 4]
     if with_surfaces and keep_all_rows:
         sizes += [
-            k // _MXFP4_BLOCK_SIZE * surface_rows,
-            n // _MXFP4_BLOCK_SIZE * surface_rows,
+            deepklox_surface_elems(num_rows, num_experts, k // _MXFP4_BLOCK_SIZE),
+            deepklox_surface_elems(num_rows, num_experts, n // _MXFP4_BLOCK_SIZE),
         ]
     # 256-byte aligned pieces, so each surface starts as aligned as its own allocation would.
     starts = [0]
