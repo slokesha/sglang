@@ -1224,12 +1224,30 @@ _ACTIVATIONS = {
     "dsv4_swiglu": dict(swiglu_limit=10.0),
     # GEMM1 outputs here are ~0.5, so only a limit this low actually clamps.
     "dsv4_swiglu_clamped": dict(swiglu_limit=0.25),
+    # Kimi-K3 SiTU: gemm1_alpha is beta (None = the kernel's 4.0), gemm1_limit is
+    # linear_beta (None = no up softcap). MXFP4 only (the FP8 wrappers reject situ).
+    "situ_default": dict(activation="situ"),
+    "situ_k3": dict(activation="situ", gemm1_alpha=4.0, gemm1_limit=25.0),
+    # With GEMM1 outputs ~0.5, beta 4 and linear_beta 25 leave both tanh softcaps
+    # in their linear range (situ ~ silu there); these small values make them bend.
+    "situ_capped": dict(activation="situ", gemm1_alpha=0.25, gemm1_limit=0.2),
+    "situ_capped_no_linear_beta": dict(activation="situ", gemm1_alpha=0.25),
 }
+
+_SITU_DEFAULT_BETA = 4.0  # cutlass_fused_experts_mxfp4's default when gemm1_alpha is None
 
 
 def _reference_activation(
     h, activation="silu", gemm1_alpha=None, gemm1_limit=None, swiglu_limit=None
 ):
+    if activation == "situ":
+        # Pure-PyTorch SiTU, independent of the situ_and_mul kernel under test.
+        beta = _SITU_DEFAULT_BETA if gemm1_alpha is None else gemm1_alpha
+        gate, up = h.float().chunk(2, dim=-1)
+        gate = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
+        if gemm1_limit is not None:
+            up = gemm1_limit * torch.tanh(up / gemm1_limit)
+        return gate * up
     if gemm1_alpha is not None:
         # Device-only op, applied to bf16 GEMM1 output like the paths under test.
         out = torch.ops.sgl_kernel.swiglu_gpt_oss_sigmoid_alpha(
@@ -1347,6 +1365,8 @@ def backend(request, monkeypatch):
 def test_cutlass_wrappers(backend, kind, act):
     # One reference for both backends of cutlass_fused_experts_*, every
     # activation between the GEMMs, and routed scaling in the combine.
+    if act.startswith("situ") and kind != "mxfp4":
+        pytest.skip("situ runs only in cutlass_fused_experts_mxfp4")
     opts = dict(_ACTIVATIONS[act], routed_scaling_factor=2.5)
     gate = 1 if opts.get("activation") == "relu2" else 2
     x, w1, w2, topk_w, topk_ids, act_qdq = _inputs(kind, 37, 2, 8, gate=gate)
@@ -1369,6 +1389,11 @@ def test_cutlass_wrappers(backend, kind, act):
         # Most of GEMM1's output must lie past the limit, or the clamp is untested.
         h = act_qdq(x) @ w1[2][0].T
         assert (h.abs() > opts["swiglu_limit"]).float().mean() > 0.3
+    if act.startswith("situ_capped"):
+        # The softcaps must bend, or a situ that runs as plain SiLU would pass the
+        # cosine check below too (about 0.79 / 0.89 against SiLU here).
+        silu_ref = _reference_moe_act(x, w1[2], w2[2], topk_ids, topk_w, act_qdq, rsf=rsf)
+        assert _cosine(ref, silu_ref) < 0.95
     assert _cosine(out.cpu(), ref) > (0.98 if kind == "mxfp4" else 0.99)
     # Cosine is blind to a uniform scale, so check the factor was applied.
     unscaled = _call_cutlass(
