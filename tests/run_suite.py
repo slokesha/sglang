@@ -70,6 +70,7 @@ suites = {
         TestFile("test_per_token_group_quant_mxfp4_fused.py"),
         TestFile("test_mxfp4_blockwise_moe.py"),
         TestFile("test_mxfp4_moe_permutation.py"),
+        TestFile("test_mxfp4_w4a4_bias.py"),
         TestFile("test_deepklox_moe_act_quant.py"),
         TestFile("test_moe_combine_triton.py"),
         TestFile("test_mxfp8_act_quant.py"),
