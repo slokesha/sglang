@@ -1404,6 +1404,68 @@ def test_cutlass_wrappers(backend, kind, act):
     )
 
 
+_SITU_CASES = [k for k in _ACTIVATIONS if k.startswith("situ")]
+
+
+def _bf16_round(x: torch.Tensor) -> torch.Tensor:
+    # W4A16 and bf16 MoE keep activations in bf16: round, do not quantize.
+    return x.to(torch.bfloat16).float()
+
+
+def _assert_situ_sensitive(act, ref, x, w1, w2, topk_ids, topk_w, act_qdq):
+    if act.startswith("situ_capped"):
+        # The softcaps must bend, or a situ that ran as plain SiLU would pass too.
+        silu_ref = _reference_moe_act(x, w1[2], w2[2], topk_ids, topk_w, act_qdq)
+        assert _cosine(ref, silu_ref) < 0.95
+
+
+@pytest.mark.skipif(
+    not (torch.xpu.is_available() and (moe_mod.is_xe2_arch() or moe_mod.is_xe3_arch())),
+    reason="needs an Xe2 or Xe3 XPU",
+)
+@pytest.mark.parametrize("act", _SITU_CASES)
+# The native W4A16 path needs a multiple of 8 experts.
+@pytest.mark.parametrize("num_tokens,topk,E", [(1, 1, 8), (37, 2, 8)])
+def test_fused_experts_situ_w4a16(monkeypatch, act, num_tokens, topk, E):
+    # fused_experts(use_mxfp4_w4a16=True, activation="situ") off deepklox. On Xe3 the
+    # situ ActType (5) is remapped to a compiled id for the unfused Xe35 W4A16 GEMMs,
+    # and situ_and_mul runs between them; on Xe2 the W4A16 GEMMs take no activation.
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: False)
+    opts = _ACTIVATIONS[act]
+    x, w1, w2, topk_w, topk_ids, _ = _inputs("mxfp4", num_tokens, topk, E)
+    out = moe_mod.fused_experts(
+        x.xpu(),
+        w1[0].xpu(),
+        w2[0].xpu(),
+        topk_w.xpu(),
+        topk_ids.xpu(),
+        use_mxfp4_w4a16=True,
+        w1_scale=w1[1].xpu(),
+        w2_scale=w2[1].xpu(),
+        **opts,
+    )
+    ref = _reference_moe_act(x, w1[2], w2[2], topk_ids, topk_w, _bf16_round, **opts)
+    _assert_situ_sensitive(act, ref, x, w1, w2, topk_ids, topk_w, _bf16_round)
+    assert _cosine(out.cpu(), ref) > 0.99
+
+
+@requires_deepklox
+@pytest.mark.parametrize("act", _SITU_CASES)
+@pytest.mark.parametrize("num_tokens,topk,E", [(1, 1, 4), (37, 2, 8)])
+def test_fused_experts_situ_deepklox_bf16(monkeypatch, act, num_tokens, topk, E):
+    # bf16 weights run on deepklox inside fused_experts, situ between its GEMMs.
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
+    opts = _ACTIVATIONS[act]
+    x, w1, w2, topk_w, topk_ids, act_qdq = _inputs("bf16", num_tokens, topk, E)
+    q1, q2, s1, s2 = _packed_inputs(w1, w2)
+    out = moe_mod.fused_experts(
+        x.xpu(), q1, q2, topk_w.xpu(), topk_ids.xpu(), w1_scale=s1, w2_scale=s2, **opts
+    )
+    ref = _reference_moe_act(x, w1[2], w2[2], topk_ids, topk_w, act_qdq, **opts)
+    _assert_situ_sensitive(act, ref, x, w1, w2, topk_ids, topk_w, act_qdq)
+    assert _cosine(out.cpu(), ref) > 0.99
+
+
 def _as_bytes(t: torch.Tensor) -> torch.Tensor:
     return t.view(torch.uint8) if t.element_size() == 1 else t
 
