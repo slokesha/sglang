@@ -80,6 +80,7 @@ suites = {
         TestFile("test_fp8_reduce_scatter.py"),
         TestFile("deepklox/test_deepklox_mla_fp8_direct_prefill.py"),
         TestFile("test_silu_and_mul_clamp.py"),
+        TestFile("test_situ_and_mul.py"),
         TestFile("test_hadamard.py"),
         TestFile("test_fp4_paged_mqa_logits.py"),
         TestFile("deepklox/test_fp4_paged_mqa_logits_deepklox.py"),
