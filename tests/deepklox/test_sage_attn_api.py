@@ -5,7 +5,7 @@ import types
 import pytest
 import sgl_kernel.sage_attn as sage_attn_mod
 
-OPS = ["sageattn_v3", "sageattn_v3_hybrid"]
+OPS = ["sageattn", "sageattn_v3", "sageattn_v3_hybrid"]
 
 
 class _Sentinel:

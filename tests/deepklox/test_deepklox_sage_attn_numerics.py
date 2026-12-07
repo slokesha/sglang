@@ -1,4 +1,4 @@
-"""Numerics of sageattn_v3 / sageattn_v3_hybrid against fp32 SDPA on Xe3P."""
+"""Numerics of sageattn_v3, sageattn_v3_hybrid and sageattn (V2 MXFP8) on Xe3P."""
 
 import math
 import sys
@@ -6,7 +6,7 @@ import sys
 import pytest
 import torch
 import torch.nn.functional as F
-from sgl_kernel import is_xe3_arch, sageattn_v3, sageattn_v3_hybrid
+from sgl_kernel import is_xe3_arch, sageattn, sageattn_v3, sageattn_v3_hybrid
 
 # XPU-only suite: tests/utils.get_device() would pick CUDA first on a mixed host.
 device = torch.device("xpu")
@@ -15,12 +15,24 @@ device = torch.device("xpu")
 # (MXFP4-bound, hmt or not): cosine ~0.966 pure / ~0.986 hybrid;
 # ||out - ref|| / ||ref|| ~0.26 / ~0.17; ||out|| / ||ref|| 1.022-1.028 /
 # 0.986-0.991. Cosine is blind to a rescaled output, so the last two bound the
-# magnitude (a 2x output has rel L2 1.0).
-MIN_COSINE = {"pure": 0.95, "hybrid": 0.975}
-MAX_REL_L2 = {"pure": 0.30, "hybrid": 0.20}
-NORM_RATIO = {"pure": (0.98, 1.07), "hybrid": (0.95, 1.02)}
+# magnitude (a 2x output has rel L2 1.0). V2 MXFP8 (V smoothing, rh128 rotation or
+# none), measured with deepklox 8c831da on seed 0 over SHAPES: cosine ~0.998,
+# rel L2 0.058-0.069, norm ratio 1.000-1.001.
+MIN_COSINE = {"pure": 0.95, "hybrid": 0.975, "mxfp8": 0.99}
+MAX_REL_L2 = {"pure": 0.30, "hybrid": 0.20, "mxfp8": 0.10}
+NORM_RATIO = {"pure": (0.98, 1.07), "hybrid": (0.95, 1.02), "mxfp8": (0.97, 1.03)}
+# The aggregates above cannot see a few bad rows: zeroing the last 4 of 4100 query
+# rows gives cosine 0.997, rel L2 0.078. So also bound the worst (token, head) row,
+# ||out - ref|| / ||ref|| over head_dim; a zeroed or doubled row scores 1.0. Max over
+# SHAPES, seeds 0-4 (both V2 rotations), deepklox 3768415f: 0.69 pure, 0.52 hybrid,
+# 0.160 mxfp8 (whole-tensor ~0.06, e4m3's 2^-4 relative step); reference rows have
+# min/mean norm >= 0.65, so the ratio is well conditioned.
+MAX_ROW_REL_L2 = {"pure": 0.85, "hybrid": 0.65, "mxfp8": 0.25}
 # (max, mean) |lse - reference| in log2; measured max ~0.30 pure, ~0.17 hybrid.
-MAX_LSE_ERROR = {"pure": (0.4, 0.15), "hybrid": (0.25, 0.08)}
+# V2 MXFP8 (deepklox 6af0539, test shape, seed 0): max 0.93, mean 0.116. Its LSE is
+# looser than V3's although its output is closer; the max is on the last, partial
+# query tile (rows 992-999; 0.53 elsewhere). A log2/ln mix-up would give ~4.
+MAX_LSE_ERROR = {"pure": (0.4, 0.15), "hybrid": (0.25, 0.08), "mxfp8": (1.2, 0.15)}
 
 
 def _deepklox_installed() -> bool:
@@ -77,6 +89,8 @@ def _check(out, ref, q, kind):
     assert cosine >= MIN_COSINE[kind], cosine
     assert rel_l2 <= MAX_REL_L2[kind], rel_l2
     assert low <= norm_ratio <= high, norm_ratio
+    row_rel_l2 = ((out - ref).norm(dim=-1) / ref.norm(dim=-1)).max().item()
+    assert row_rel_l2 <= MAX_ROW_REL_L2[kind], row_rel_l2
 
 
 @pytest.mark.parametrize("shape", SHAPES, ids=str)
@@ -113,11 +127,63 @@ def test_sageattn_v3_hybrid_valid_kv_len(shape):
     assert _cosine(out, unmasked_ref) < _cosine(out, masked_ref)
 
 
-@pytest.mark.parametrize("kind", ["pure", "hybrid"])
+def _sage_v2_built() -> bool:
+    import deepklox._C
+
+    return hasattr(deepklox._C, "sageattn_v2")
+
+
+def _sageattn_v2_mxfp8(q, k, v, qk_rotation="rh128", return_lse=False):
+    # SGLang's Sage V2 MXFP8 fallback call. The rh128 rotation is orthonormal, so
+    # the LSE is that of the unrotated Q/K.
+    if not _sage_v2_built():
+        pytest.skip(
+            "deepklox was built without SageAttention V2 (DEEPKLOX_SAGEATTN_V2)"
+        )
+    return sageattn(
+        q,
+        k,
+        v,
+        precision="mxfp8",
+        sm_scale=q.shape[3] ** -0.5,
+        smooth_k=False,
+        smooth_v=True,
+        qk_rotation=qk_rotation,
+        rotation_seed=42,
+        return_lse=return_lse,
+    )
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=str)
+@pytest.mark.parametrize("qk_rotation", ["rh128", None])
+def test_sageattn_v2_mxfp8(shape, qk_rotation):
+    q, k, v = _qkv(*shape)
+    out = _sageattn_v2_mxfp8(q, k, v, qk_rotation=qk_rotation)
+    _check(out, _reference(q, k, v), q, "mxfp8")
+
+
+@pytest.mark.parametrize("corruption", ["zero", "double"])
+def test_check_catches_partial_tail_corruption(corruption):
+    # Rows 4096-4099 are the partial last query tile for any power-of-two tile size
+    # of 8 to 4096; corrupting only them keeps every whole-tensor metric in bounds.
+    q, k, v = _qkv(4100, 4100, 4, 128)
+    ref = _reference(q, k, v)
+    out = _sageattn_v2_mxfp8(q, k, v)
+    _check(out, ref, q, "mxfp8")
+    out[:, 4096:] = 0 if corruption == "zero" else 2 * out[:, 4096:]
+    with pytest.raises(AssertionError):
+        _check(out, ref, q, "mxfp8")
+
+
+@pytest.mark.parametrize("kind", ["pure", "hybrid", "mxfp8"])
 def test_return_lse(kind):
     seq, heads, head_dim = 1000, 4, 128
     q, k, v = _qkv(seq, seq, heads, head_dim)
-    attn = sageattn_v3 if kind == "pure" else sageattn_v3_hybrid
+    attn = {
+        "pure": sageattn_v3,
+        "hybrid": sageattn_v3_hybrid,
+        "mxfp8": _sageattn_v2_mxfp8,
+    }[kind]
     out, lse = attn(q, k, v, return_lse=True)
     _check(out, _reference(q, k, v), q, kind)
     logits = torch.einsum("bqhd,bkhd->bhqk", q.float(), k.float()) * head_dim**-0.5

@@ -47,6 +47,7 @@ export USE_DEEPKLOX=1
 | mHC | `mhc_pre_delayed`, `mhc_fused_post_pre_delayed` |
 | HC | `hc_silu`, `hc_gate_mix`, `hc_combine` |
 | SageAttention V3 (Xe3P only, needs deepklox with PR #450; `tensor_layout` defaults to `"NHD"`, deepklox's is `"HND"`) | `sageattn_v3` (MXFP4 QK and PV), `sageattn_v3_hybrid` (MXFP4 QK, MXFP8 PV) |
+| SageAttention V2 / V1 (Xe3P only, at every precision; deepklox built with `DEEPKLOX_SAGEATTN_V2=1`, the `install_deepklox.sh` default; `tensor_layout` defaults to `"NHD"`) | `sageattn` (`precision="auto"` default, which deepklox resolves to MXFP8 with V smoothing and, at head_dim 128, the rh128 Q/K rotation; pass `precision="mxfp8"` to pin MXFP8; `"fp8"`; `"v1"` needs deepklox built with `DEEPKLOX_SAGEATTN_V1=1`) |
 | Weight prepack | `prepack_moe_weights_xe3`, `prepack_moe_weight_scales_xe3`, `prepack_causal_conv1d_weight` |
 
 **deepklox when the flag is on** (native kernel otherwise):

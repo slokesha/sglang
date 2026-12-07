@@ -22,9 +22,8 @@
 #                            (default: /opt/intel/oneapi/setvars.sh)
 #   DEEPKLOX_KERNELS="..."   deepklox kernel groups to build (default: the ones
 #                            sgl-kernel-xpu calls, see below)
-#   DEEPKLOX_SAGEATTN_V1=1 / DEEPKLOX_SAGEATTN_V2=1
-#                            also build SageAttention V1 / V2 (default: off; only
-#                            V3 is called)
+#   DEEPKLOX_SAGEATTN_V1=1   also build SageAttention V1 (default: off; not called)
+#   DEEPKLOX_SAGEATTN_V2=0   skip SageAttention V2 (default: on; sageattn calls it)
 #   CLEAN=0                  keep deepklox's build/ directory (default: remove it,
 #                            so a change of build flags takes effect)
 #   MAX_JOBS / SYCL_THREADS  compile parallelism; about 5 GB per job, so use
@@ -43,13 +42,13 @@ CLEAN=${CLEAN:-1}
 PIP_TOOL=${PIP_TOOL:-auto}
 # The groups behind sgl-kernel-xpu's deepklox paths: FA (mha_*), sparse MLA,
 # the indexer's paged MQA logits (mqa_logits), mHC, GDN (gdn + causal_conv1d),
-# QSA, HC, the MoE grouped GEMM, SageAttention V3 (sageattn) and norm (the
+# QSA, HC, the MoE grouped GEMM, SageAttention V3 / V2 (sageattn) and norm (the
 # DeepSeek-V4.1 v41_new KV insert).
 DEEPKLOX_KERNELS=${DEEPKLOX_KERNELS:-"mha_prefill,mha_decode,sparse_mla_prefill,sparse_mla_decode,mqa_logits,mhc,gdn,causal_conv1d,qsa,hc,moe_gemm,sageattn,norm"}
-# sgl-kernel-xpu calls only SageAttention V3 (pure and hybrid, on by default in
-# deepklox), so skip the V1/V2 families of the sageattn group unless asked for.
+# sgl-kernel-xpu calls SageAttention V3 (pure and hybrid, on by default in deepklox)
+# and V2 (sageattn), so of the sageattn group's other families only V1 is skipped.
 DEEPKLOX_SAGEATTN_V1=${DEEPKLOX_SAGEATTN_V1:-0}
-DEEPKLOX_SAGEATTN_V2=${DEEPKLOX_SAGEATTN_V2:-0}
+DEEPKLOX_SAGEATTN_V2=${DEEPKLOX_SAGEATTN_V2:-1}
 
 log() { echo "[install_deepklox] $*"; }
 die() {
@@ -171,7 +170,7 @@ DEEPKLOX_ENABLED_KERNELS="$DEEPKLOX_KERNELS" \
 
 # 5. Verify ----------------------------------------------------------------------
 cd / # import the installed package, not the source tree
-EXPECTED_COMMIT=$COMMIT "$PYTHON" - << 'EOF'
+EXPECTED_COMMIT=$COMMIT DEEPKLOX_SAGEATTN_V2=$DEEPKLOX_SAGEATTN_V2 "$PYTHON" - << 'EOF'
 import importlib.metadata as md
 import os
 
@@ -197,6 +196,8 @@ ops = {
     "sageattn (V3 pure)": "sageattn_v3",
     "sageattn (V3 hybrid)": "sageattn_v3_hybrid",
 }
+if os.environ.get("DEEPKLOX_SAGEATTN_V2", "1") != "0":
+    ops["sageattn (V2)"] = "sageattn_v2"
 missing = [f"{group} ({op})" for group, op in ops.items() if not hasattr(_C, op)]
 assert not missing, f"kernel groups not built: {', '.join(missing)}"
 # sgl_kernel.sageattn_v3 passes hmt, which deepklox's pure V3 takes since PR #450.

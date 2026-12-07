@@ -49,3 +49,36 @@ def sageattn_v3_hybrid(
         valid_kv_len=valid_kv_len,
         hmt=hmt,
     )
+
+
+def sageattn(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    tensor_layout: str = "NHD",
+    is_causal: bool = False,
+    sm_scale: Optional[float] = None,
+    smooth_k: Optional[bool] = None,
+    precision: str = "auto",
+    return_lse: bool = False,
+    smooth_v: Optional[bool] = None,
+    qk_rotation: Optional[str] = "auto",
+    rotation_seed: int = 42,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    """SageAttention V2 (MXFP8 / FP8) and V1. See ``deepklox.sageattn`` for the full
+    contract. Pass tensor_layout for HND inputs: an HND [B, H, S, D] tensor is also a
+    valid NHD shape, so a wrong layout is not detected."""
+    return import_deepklox().sageattn(
+        q=q,
+        k=k,
+        v=v,
+        tensor_layout=tensor_layout,
+        is_causal=is_causal,
+        sm_scale=sm_scale,
+        smooth_k=smooth_k,
+        precision=precision,
+        return_lse=return_lse,
+        smooth_v=smooth_v,
+        qk_rotation=qk_rotation,
+        rotation_seed=rotation_seed,
+    )
