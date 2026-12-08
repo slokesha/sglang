@@ -7,13 +7,16 @@
  *     output_s = absmax(input) / 448          (one scalar, cross-block reduce)
  *   then, for every element:
  *     output_q[i] = clamp(input[i] / (output_s + eps), -448, 448)  -> e4m3fn
+ *   static (is_static=true): the same without eps, i.e. input[i] / output_s
  *
  * Self-contained JIT port of the AOT kernel in src/sycl/per_tensor_quant_fp8.cpp.
  * Kept numerically close to it:
  *   - grid-stride vectorized load (VEC_SIZE = 16 / sizeof(T)) + scalar tail loop
  *   - fp32 absmax accumulation, block reduce_over_group(maximum), then a
  *     cross-block atomic-CAS max into the single output_s
- *   - eps = 1e-8 guard in the reciprocal (matches AOT)
+ *   - eps = 1e-8 guard in the reciprocal on the dynamic path only (matches AOT)
+ *   - the dynamic path zeroes output_s before the absmax pass (matches AOT)
+ *   - NaN inputs quantize to NaN, as in torch's fp8 cast (matches AOT)
  *
  * Differences from AOT (behaviorally identical):
  *   - FP8 e4m3fn conversion uses a self-contained c10-style routine instead of
@@ -38,8 +41,8 @@ static constexpr int kBlockSize = 256;
 static constexpr float kFp8E4M3Max = 448.0f;
 static constexpr float kEps = 1e-8f;
 
-// c10-style round-to-nearest-even float -> e4m3fn (finite; NaN at 0x7f/0xff).
-// Inputs are pre-clamped to +-448, so the saturation branch is unreached.
+// c10-style round-to-nearest-even float -> e4m3fn (NaN at 0x7f/0xff).
+// Inputs are clamped to +-448 or NaN, so the first branch only sees NaN.
 inline uint8_t fp32_to_e4m3fn(float f) {
   const uint32_t fp8_max_bits = static_cast<uint32_t>(1087) << 20;
   const uint32_t denorm_mask = static_cast<uint32_t>(141) << 23;
@@ -51,7 +54,7 @@ inline uint8_t fp32_to_e4m3fn(float f) {
   f_bits ^= sign;
 
   if (f_bits >= fp8_max_bits) {
-    result = 0x7f;  // NaN / out-of-range (unreached after clamp)
+    result = 0x7f;  // NaN
   } else if (f_bits < (static_cast<uint32_t>(121) << 23)) {
     float shifted = ::sycl::bit_cast<float>(f_bits) + ::sycl::bit_cast<float>(denorm_mask);
     f_bits = ::sycl::bit_cast<uint32_t>(shifted);
@@ -121,21 +124,26 @@ class PerTensorAbsMaxKernel {
   int64_t num_elements_;
 };
 
+// Clamp to +-448. NaN passes through (fmin/fmax would turn it into +448).
+inline float clamp_e4m3(float v) {
+  return v < -kFp8E4M3Max ? -kFp8E4M3Max : (v > kFp8E4M3Max ? kFp8E4M3Max : v);
+}
+
 // ---------------------------------------------------------------------------
 // Quantize kernel: grid-stride vectorized scale-clip-cast to e4m3fn (uint8).
 // ---------------------------------------------------------------------------
 template <typename T, int VEC_SIZE>
 class PerTensorQuantFP8Kernel {
  public:
-  PerTensorQuantFP8Kernel(const T* input, uint8_t* output, const float* scale, int64_t num_elements)
-      : input_(input), output_(output), scale_(scale), num_elements_(num_elements) {}
+  PerTensorQuantFP8Kernel(const T* input, uint8_t* output, const float* scale, float eps, int64_t num_elements)
+      : input_(input), output_(output), scale_(scale), eps_(eps), num_elements_(num_elements) {}
 
   [[sycl::reqd_sub_group_size(kSubGroupSize)]] void operator()(::sycl::nd_item<1> item) const {
     const int64_t gid = item.get_global_id(0);
     const int64_t grid_size = item.get_global_range(0);
     const int64_t num_vec_elems = num_elements_ / VEC_SIZE;
 
-    const float scale_val = 1.0f / (*scale_ + kEps);
+    const float scale_val = 1.0f / (*scale_ + eps_);
     using vec_type_in = ::sycl::vec<T, VEC_SIZE>;
     using vec_type_out = ::sycl::vec<uint8_t, VEC_SIZE>;
 
@@ -146,9 +154,7 @@ class PerTensorQuantFP8Kernel {
       vec_type_out output_vec;
 #pragma unroll
       for (int j = 0; j < VEC_SIZE; ++j) {
-        float val = static_cast<float>(input_vec[j]) * scale_val;
-        val = ::sycl::fmax(-kFp8E4M3Max, ::sycl::fmin(val, kFp8E4M3Max));
-        output_vec[j] = fp32_to_e4m3fn(val);
+        output_vec[j] = fp32_to_e4m3fn(clamp_e4m3(static_cast<float>(input_vec[j]) * scale_val));
       }
       output_vec.store(
           0,
@@ -158,9 +164,7 @@ class PerTensorQuantFP8Kernel {
 
     const int64_t remaining_start = num_vec_elems * VEC_SIZE;
     for (int64_t idx = remaining_start + gid; idx < num_elements_; idx += grid_size) {
-      float val = static_cast<float>(input_[idx]) * scale_val;
-      val = ::sycl::fmax(-kFp8E4M3Max, ::sycl::fmin(val, kFp8E4M3Max));
-      output_[idx] = fp32_to_e4m3fn(val);
+      output_[idx] = fp32_to_e4m3fn(clamp_e4m3(static_cast<float>(input_[idx]) * scale_val));
     }
   }
 
@@ -168,6 +172,7 @@ class PerTensorQuantFP8Kernel {
   const T* input_;
   uint8_t* output_;
   const float* scale_;
+  float eps_;  // 0 for a static scale, kEps for a dynamic one
   int64_t num_elements_;
 };
 
@@ -184,6 +189,7 @@ void per_tensor_quant_fp8_launcher(
   float* output_s_ptr = static_cast<float*>(output_s);
 
   const int64_t block_cap = kIsStatic ? 4096 : 2048;
+  constexpr float kQuantEps = kIsStatic ? 0.0f : kEps;
   const int64_t num_blocks = std::min((num_elements + kBlockSize - 1) / kBlockSize, block_cap);
   const ::sycl::range<1> global_range(static_cast<size_t>(num_blocks) * kBlockSize);
   const ::sycl::range<1> local_range(kBlockSize);
@@ -194,21 +200,22 @@ void per_tensor_quant_fp8_launcher(
     vec_size >>= 1;
   }
 
-#define SGL_PTQ_LAUNCH(NVAL)                                                                      \
-  do {                                                                                            \
-    if constexpr (!kIsStatic) {                                                                   \
-      queue.submit([&](::sycl::handler& cgh) {                                                    \
-        cgh.parallel_for(                                                                         \
-            ::sycl::nd_range<1>(global_range, local_range),                                       \
-            PerTensorAbsMaxKernel<T, NVAL>(input_ptr, output_s_ptr, num_elements));               \
-      });                                                                                         \
-      queue.wait_and_throw();                                                                     \
-    }                                                                                             \
-    queue.submit([&](::sycl::handler& cgh) {                                                      \
-      cgh.parallel_for(                                                                           \
-          ::sycl::nd_range<1>(global_range, local_range),                                         \
-          PerTensorQuantFP8Kernel<T, NVAL>(input_ptr, output_q_ptr, output_s_ptr, num_elements)); \
-    });                                                                                           \
+#define SGL_PTQ_LAUNCH(NVAL)                                                                                 \
+  do {                                                                                                       \
+    if constexpr (!kIsStatic) {                                                                              \
+      queue.memset(output_s_ptr, 0, sizeof(float));                                                          \
+      queue.submit([&](::sycl::handler& cgh) {                                                               \
+        cgh.parallel_for(                                                                                    \
+            ::sycl::nd_range<1>(global_range, local_range),                                                  \
+            PerTensorAbsMaxKernel<T, NVAL>(input_ptr, output_s_ptr, num_elements));                          \
+      });                                                                                                    \
+      queue.wait_and_throw();                                                                                \
+    }                                                                                                        \
+    queue.submit([&](::sycl::handler& cgh) {                                                                 \
+      cgh.parallel_for(                                                                                      \
+          ::sycl::nd_range<1>(global_range, local_range),                                                    \
+          PerTensorQuantFP8Kernel<T, NVAL>(input_ptr, output_q_ptr, output_s_ptr, kQuantEps, num_elements)); \
+    });                                                                                                      \
   } while (0)
 
   switch (vec_size) {

@@ -365,9 +365,32 @@ def sgl_per_tensor_quant_fp8(
     output_s: torch.Tensor,
     is_static: bool,
 ) -> None:
+    """Quantize ``input`` to FP8 with one per-tensor scale.
+
+    ``output_q = fp8(clamp(input * (1 / scale), -fp8_max, fp8_max))``
+    computed in fp32 and rounded to nearest even, the same as torch's fp8 cast
+    (NaN stays NaN). With ``is_static`` the scale is read from ``output_s``
+    (one element); otherwise ``output_s`` is overwritten with
+    ``max(|input|) / fp8_max`` first, and the reciprocal is taken of
+    ``scale + 1e-8`` so an all-zero input quantizes to zero.
+
+    ``input`` may be a row-strided view, e.g. q split from a fused qkv
+    projection as ``[tokens, heads, head_dim]`` or
+    ``[batch, tokens, heads, head_dim]``: rows of contiguous elements with
+    any row stride. ``output_q`` takes the same shape and is contiguous or
+    row-strided, with a row stride of at least the row size so rows do not
+    overlap. Other input layouts are copied to contiguous first. A contiguous
+    ``output_q`` may also be larger than ``input`` (e.g. rows padded by
+    ``num_token_padding``); only its first ``input.numel()`` elements are
+    written.
+    """
     torch.ops.sgl_kernel.sgl_per_tensor_quant_fp8.default(
         input, output_q, output_s, is_static
     )
+
+
+# Callers can pass row-strided views (see the docstring) without .contiguous().
+sgl_per_tensor_quant_fp8.supports_row_stride = True
 
 
 def sgl_per_token_group_quant_fp4(
