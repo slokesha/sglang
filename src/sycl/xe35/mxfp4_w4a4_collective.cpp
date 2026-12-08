@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <optional>
 
+#include "moe_b_scale_view.h"
 #include "sgl_kernel_export.h"
 #include "sycl/kernels/moe/xe35/device/grouped_gemm_runner.hpp"
 
@@ -325,12 +326,6 @@ void launch_w4a4_collective(
 #undef SGL_GG_CALL
 }
 
-// [E, N, K/32] row-major scales viewed as the N-dense [E, K/32, N] transposed view.
-bool is_n_dense_b_scale_view(const torch::Tensor& s, int64_t N, int64_t scale_k) {
-  return s.size(1) == N && s.size(2) == scale_k && s.stride(0) == N * scale_k && (N == 1 || s.stride(1) == 1) &&
-         (scale_k == 1 || s.stride(2) == N);
-}
-
 // Validates the operands of the collective path; `groups`, `N` and `K` are derived
 // from the tensors by the callers.
 void check_w4a4_operands(
@@ -408,7 +403,7 @@ void check_w4a4_operands(
   TORCH_CHECK(
       b_scale.dim() == 3 && b_scale.size(0) == groups &&
           ((b_scale.size(1) == scale_k && b_scale.size(2) == N && b_scale.is_contiguous()) ||
-           is_n_dense_b_scale_view(b_scale, N, scale_k)),
+           at::native::xpu::moe_b_scales_are_mn_major(b_scale, N, scale_k)),
       "b_scale must be dense along N: either a contiguous [num_experts, ceil(K/32), N] tensor "
       "or its [num_experts, N, ceil(K/32)] transposed view");
 
@@ -516,7 +511,7 @@ SGL_KERNEL_EXPORT bool sgl_mxfp4_w4a4_try_flat(
       !a.is_contiguous() || !b.is_contiguous() || !scales_a.is_contiguous()) {
     return false;
   }
-  const bool b_scale_dense_view = is_n_dense_b_scale_view(scales_b, N, scale_k);
+  const bool b_scale_dense_view = at::native::xpu::moe_b_scales_are_mn_major(scales_b, N, scale_k);
   if (!b_scale_dense_view && !scales_b.is_contiguous()) return false;
 
   const int32_t* psz = problem_sizes_host.data_ptr<int32_t>();

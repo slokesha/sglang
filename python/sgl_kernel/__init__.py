@@ -268,6 +268,7 @@ from sgl_kernel.moe import (
     mxfp4_blockwise_scaled_grouped_mm,
     prepack_moe_weight_scales_xe3,
     prepack_moe_weights_xe3,
+    prepare_moe_b_scales_mn_major,
     prepare_moe_input,
     prepare_moe_weights,
     remap_hidden_states,

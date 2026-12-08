@@ -415,6 +415,27 @@ def prepare_moe_weights(
     return prepared_weights, prepared_scales
 
 
+def prepare_moe_b_scales_mn_major(scale_grid: torch.Tensor) -> torch.Tensor:
+    """Store an [E, N, K/32] E8M0 weight-scale grid MN-major, for the native
+    Xe3 kernels of cutlass_fused_experts_fp8 (MXFP8) and _mxfp4.
+
+    Call once at weight-load time. The result has the same shape and values;
+    only its memory is [E, K/32, N], the layout those kernels read. Passed as
+    is to either wrapper, it spares them transposing every expert's scales on
+    every call; cutlass_fused_experts_fp8 also takes its transposed view, as
+    sglang passes its weights and scales, but cutlass_fused_experts_mxfp4 takes
+    no transposed views. Not for deepklox, which takes
+    prepack_moe_weight_scales_xe3's surface instead.
+    """
+    assert scale_grid.dim() == 3, "expects an [E, N, K/32] scale grid"
+    return scale_grid.transpose(1, 2).contiguous().transpose(1, 2)
+
+
+def _is_mn_major(scale: torch.Tensor) -> bool:
+    _, n, scale_k = scale.shape
+    return scale_k > 1 and scale.stride() == (n * scale_k, 1, n)
+
+
 def _deepklox_pack_a_scales(a_scale: torch.Tensor, m_counts: torch.Tensor):
     """Pack the A scales into deepklox's A surface on the device.
 
@@ -610,6 +631,9 @@ def _validate_moe_activation(
         assert (
             gemm1_limit is None
         ), "gemm1_limit requires gemm1_alpha for GPT-OSS SwiGLU"
+    # The fused deepklox kernels read <= 0 as "no clamp"; NaN fails too.
+    if swiglu_limit is not None and not swiglu_limit > 0:
+        raise ValueError(f"swiglu_limit must be positive, got {swiglu_limit}")
 
 
 def _moe_unfused_activation(
@@ -708,6 +732,79 @@ def _zeroed_moe_scratch(
     return counts, problem_sizes1, problem_sizes2, a_surface, act_surface
 
 
+# Kinds and activations whose A operands the fused producers build; the value
+# is their `kind` code.
+_DEEPKLOX_FUSED_KINDS = {"mxfp8": 0, "fp8_block": 1, "mxfp4": 2}
+
+
+def _deepklox_fusable(
+    quant: Optional[str],
+    activation: str,
+    gemm1_alpha: Optional[float],
+    gemm1_limit: Optional[float],
+) -> bool:
+    """Whether _deepklox_fused_moe_unscattered takes the call: a kind and
+    activation its producers build. MXFP4 yields to set_moe_fused_quant(True),
+    a per-model choice of the Triton producers (sglang: DeepSeek-V4.1)."""
+    if quant == "mxfp4" and (use_fused_gather_quant() or use_fused_act_quant()):
+        return False
+    return (
+        quant in _DEEPKLOX_FUSED_KINDS
+        and activation == "silu"
+        and gemm1_alpha is None
+        and gemm1_limit is None
+    )
+
+
+def _deepklox_scale_k_and_bytes(k: int, quant: str) -> Tuple[int, int]:
+    """A-scale entries per row of width k, and bytes per entry, for a kind."""
+    if quant == "fp8_block":
+        return k // _FP8_BLOCK, 4
+    return k // _MXFP8_MXFP4_GROUP, 1
+
+
+def _deepklox_fused_a(rows: int, k: int, quant: str, num_experts: int, layout, device):
+    """Empty quantized A [rows, k] and A-scale surface, in the dtypes moe_gemm
+    takes, for the fused producers to fill. Sized like _deepklox_pack_a_scales'
+    surface; only the experts' blocks are written."""
+    scale_k, scale_bytes = _deepklox_scale_k_and_bytes(k, quant)
+    a_q = torch.empty(
+        (rows, k // 2 if quant == "mxfp4" else k), dtype=torch.uint8, device=device
+    )
+    surface = torch.empty(
+        scale_a_max_elems(rows, num_experts, scale_k, scale_bytes, layout),
+        dtype=torch.float32 if quant == "fp8_block" else torch.uint8,
+        device=device,
+    )
+    return a_q, surface
+
+
+def _deepklox_fused_gemm(
+    out, a_q, surface, w, w_scale, m_counts, quant, num_tokens
+) -> None:
+    # num_tokens bounds every expert's rows: with it, small decode batches take
+    # deepklox's decode plan (and, for short K over many experts, its planned
+    # decode tile) instead of the plan a.shape[0] = tokens * topk would pick.
+    import deepklox  # optional dependency, so not imported with sgl_kernel
+
+    if quant == "mxfp4":
+        w = w.view(torch.uint8)
+    else:
+        a_q = a_q.view(torch.float8_e4m3fn)
+    if quant != "fp8_block":
+        w_scale = w_scale.view(torch.float8_e8m0fnu)
+        surface = surface.view(torch.float8_e8m0fnu)
+    deepklox.moe_gemm(
+        a_q,
+        w,
+        a_scale=surface.unsqueeze(0),
+        b_scale=w_scale,
+        m_counts=m_counts,
+        out=out,
+        num_tokens=num_tokens,
+    )
+
+
 def _deepklox_fused_moe(
     rep_a: Optional[torch.Tensor | Tuple[torch.Tensor, torch.Tensor]],
     w1: torch.Tensor,
@@ -733,6 +830,7 @@ def _deepklox_fused_moe(
     prequantized MXFP4 with its scales), then the weighted combine into out.
     gemm1_a, given instead of rep_a, is the first GEMM's quantized A and its
     scale surface (gather_mxfp4_quant_deepklox), already cut to the routed rows.
+    _deepklox_fused_moe_unscattered is the faster path for the kinds it takes.
     With sp_handle, ccl owns the unpermute + reduce-scatter of its routes
     (c_map and topk_weights are unused)."""
     assert (rep_a is None) != (gemm1_a is None)
@@ -783,6 +881,86 @@ def _deepklox_fused_moe(
     if sp_handle is not None:
         return ccl.unpermute_reducescatter_fusion(cache3, sp_handle, output=out)
     if out.device.type == "xpu" and use_triton_combine():
+        moe_combine(cache3, out, c_map, topk_weights, routed_scaling_factor)
+        return out
+    torch.ops.sgl_kernel.apply_shuffle_mul_sum.default(
+        cache3,
+        out,
+        c_map,
+        1.0 if routed_scaling_factor is None else routed_scaling_factor,
+        topk_weights,
+    )
+    return out
+
+
+def _deepklox_fused_moe_unscattered(
+    tokens: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    quant: str,
+    topk_weights: torch.Tensor,
+    out: torch.Tensor,
+    swiglu_limit: Optional[float],
+    routed_scaling_factor: Optional[float],
+) -> torch.Tensor:
+    """A whole MoE layer on deepklox from the token rows, for the kinds and
+    activations _deepklox_fusable admits, in vLLM's six launches: routing,
+    GEMM1's A quantized once per token and scattered, GEMM1, the activation
+    quantized as GEMM2's A, GEMM2, and the combine."""
+    kind = _DEEPKLOX_FUSED_KINDS[quant]
+    num_experts, device = w1.shape[0], tokens.device
+    tokens = tokens.contiguous()
+    topk_ids = topk_ids.reshape(-1).to(torch.int32).contiguous()
+    rows = topk_ids.numel()
+
+    layout = deepklox_a_scale_layout()
+    inter = w1.shape[1] // 2
+    scale_k1, scale_bytes = _deepklox_scale_k_and_bytes(tokens.shape[1], quant)
+    scale_k2, _ = _deepklox_scale_k_and_bytes(inter, quant)
+    row_align, align_elems = layout.row_align, layout.align_elems(scale_bytes)
+    m_counts = torch.empty(num_experts, dtype=torch.int32, device=device)
+    c_map = torch.empty(rows, dtype=torch.int32, device=device)
+    # Each expert's first row, and its block in each GEMM's A-scale surface.
+    offsets = torch.empty((3, num_experts), dtype=torch.int32, device=device)
+    torch.ops.sgl_kernel.deepklox_moe_route.default(
+        topk_ids, scale_k1, scale_k2, row_align, align_elems, m_counts, c_map, offsets
+    )
+    # Under expert parallelism most routes may be other ranks'; large eager
+    # calls size every buffer below for the local ones only.
+    rows = _routed_rows(m_counts, rows)
+    if rows == 0:
+        return out.zero_()
+
+    a1, s1 = _deepklox_fused_a(
+        rows, tokens.shape[1], quant, num_experts, layout, device
+    )
+    torch.ops.sgl_kernel.deepklox_scatter_quant.default(
+        tokens, topk_ids, c_map, m_counts, offsets, kind, row_align, align_elems, a1, s1
+    )
+    cache1 = torch.empty((rows, w1.shape[1]), device=device, dtype=tokens.dtype)
+    _deepklox_fused_gemm(cache1, a1, s1, w1, w1_scale, m_counts, quant, tokens.shape[0])
+
+    a2, s2 = _deepklox_fused_a(rows, inter, quant, num_experts, layout, device)
+    torch.ops.sgl_kernel.deepklox_act_quant.default(
+        cache1,
+        topk_ids,
+        c_map,
+        m_counts,
+        kind,
+        0.0 if swiglu_limit is None else swiglu_limit,
+        offsets,
+        row_align,
+        align_elems,
+        a2,
+        s2,
+    )
+    cache3 = torch.empty((rows, w2.shape[1]), device=device, dtype=tokens.dtype)
+    _deepklox_fused_gemm(cache3, a2, s2, w2, w2_scale, m_counts, quant, tokens.shape[0])
+
+    if use_triton_combine():
         moe_combine(cache3, out, c_map, topk_weights, routed_scaling_factor)
         return out
     torch.ops.sgl_kernel.apply_shuffle_mul_sum.default(
@@ -2660,7 +2838,11 @@ def cutlass_fused_experts_fp8(
                 "cutlass_fused_experts_fp8: prepacked scales run only on deepklox "
                 "(USE_DEEPKLOX=1 on Xe3, bf16 activations)"
             )
-        w1_scale, w2_scale = w1_scale.contiguous(), w2_scale.contiguous()
+        # MN-major MXFP8 scales are the layout the kernel reads; keep them.
+        w1_scale, w2_scale = (
+            s if use_mxfp8 and _is_mn_major(s) else s.contiguous()
+            for s in (w1_scale, w2_scale)
+        )
         if use_mxfp8:
             w1_scale = w1_scale.view(torch.uint8)
             w2_scale = w2_scale.view(torch.uint8)
@@ -2692,6 +2874,27 @@ def cutlass_fused_experts_fp8(
         assert (
             w2_scale.shape == expected_w2_scale_shape
         ), f"MXFP8 w2_scale must be {expected_w2_scale_shape}, got {tuple(w2_scale.shape)}"
+
+    if output is None:
+        output = torch.empty((m, k), dtype=out_dtype, device=device)
+    # Its caches, and so the combine, are in a's dtype.
+    if output.dtype == a.dtype and _deepklox_fusable(
+        deepklox_quant, activation, gemm1_alpha, gemm1_limit
+    ):
+        # Routes, quantizes and scatters in its own kernels.
+        return _deepklox_fused_moe_unscattered(
+            a,
+            topk_ids,
+            w1_q,
+            w2_q,
+            w1_scale,
+            w2_scale,
+            deepklox_quant,
+            topk_weights,
+            output,
+            swiglu_limit,
+            routed_scaling_factor,
+        )
 
     a_map = torch.empty((topk_ids.numel(),), dtype=torch.int32, device=device)
     c_map = torch.empty((topk_ids.numel(),), dtype=torch.int32, device=device)
@@ -2725,8 +2928,6 @@ def cutlass_fused_experts_fp8(
     rep_a = torch.empty((m * topk, k), dtype=a.dtype, device=device)
     scatter_tokens_to_experts(a, c_map, rep_a)
 
-    if output is None:
-        output = torch.empty((m, k), dtype=out_dtype, device=device)
     if deepklox_quant is not None:
         return _deepklox_fused_moe(
             rep_a,
@@ -3411,6 +3612,30 @@ def cutlass_fused_experts_mxfp4(
             sp_handle=handle,
         )
 
+    if output is None:
+        output = torch.empty((m, k), dtype=out_dtype, device=device)
+    # a_mxfp4 is already quantized and a holds no values, so it takes the
+    # gather below; the fused caches, and so the combine, are in a's dtype.
+    if (
+        a_mxfp4 is None
+        and output.dtype == a.dtype
+        and _deepklox_fusable(deepklox_quant, activation, gemm1_alpha, gemm1_limit)
+    ):
+        # Routes, quantizes and scatters in its own kernels.
+        return _deepklox_fused_moe_unscattered(
+            a,
+            topk_ids,
+            w1_q,
+            w2_q,
+            w1_scale,
+            w2_scale,
+            deepklox_quant,
+            topk_weights,
+            output,
+            swiglu_limit,
+            routed_scaling_factor,
+        )
+
     a_map = torch.empty((topk_ids.numel(),), dtype=torch.int32, device=device)
     c_map = torch.empty((topk_ids.numel(),), dtype=torch.int32, device=device)
 
@@ -3479,8 +3704,6 @@ def cutlass_fused_experts_mxfp4(
         rep_a = torch.empty((m * topk, k), dtype=a.dtype, device=device)
         scatter_tokens_to_experts(a, c_map, rep_a)
 
-    if output is None:
-        output = torch.empty((m, k), dtype=out_dtype, device=device)
     if deepklox_quant is not None:
         return _deepklox_fused_moe(
             rep_a,

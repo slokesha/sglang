@@ -382,6 +382,18 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("deepklox_pack_a_scales", torch::kXPU, &deepklox_pack_a_scales);
   m.def("deepklox_quant_fp8_per_token(Tensor input, Tensor! output_q, Tensor! output_scale) -> ()");
   m.impl("deepklox_quant_fp8_per_token", torch::kXPU, &deepklox_quant_fp8_per_token);
+  m.def(
+      "deepklox_moe_route(Tensor topk_ids, int scale_k1, int scale_k2, int row_align, int align_elems, "
+      "Tensor! m_counts, Tensor! c_map, Tensor! offsets) -> ()");
+  m.impl("deepklox_moe_route", torch::kXPU, &deepklox_moe_route);
+  m.def(
+      "deepklox_scatter_quant(Tensor x, Tensor topk_ids, Tensor c_map, Tensor m_counts, Tensor offsets, int kind, "
+      "int row_align, int align_elems, Tensor! out_q, Tensor! surface) -> ()");
+  m.impl("deepklox_scatter_quant", torch::kXPU, &deepklox_scatter_quant);
+  m.def(
+      "deepklox_act_quant(Tensor h, Tensor topk_ids, Tensor c_map, Tensor m_counts, int kind, float swiglu_limit, "
+      "Tensor offsets, int row_align, int align_elems, Tensor! out_q, Tensor! surface) -> ()");
+  m.impl("deepklox_act_quant", torch::kXPU, &deepklox_act_quant);
 
 // Xe20 only kernels
 #if SYCL_INTEL_TARGET == 20

@@ -21,6 +21,8 @@
 #include <c10/xpu/XPUStream.h>
 #include <torch/extension.h>
 
+#include "moe_b_scale_view.h"
+
 #include <cute/tensor.hpp>
 #include <cute/arch/mma_xe.hpp>
 

@@ -816,6 +816,38 @@ void deepklox_pack_a_scales(
     torch::Tensor& surface);
 
 void deepklox_quant_fp8_per_token(const torch::Tensor& input, torch::Tensor& output_q, torch::Tensor& output_scale);
+void deepklox_moe_route(
+    const torch::Tensor& topk_ids,
+    int64_t scale_k1,
+    int64_t scale_k2,
+    int64_t row_align,
+    int64_t align_elems,
+    torch::Tensor& m_counts,
+    torch::Tensor& c_map,
+    torch::Tensor& offsets);
+void deepklox_scatter_quant(
+    const torch::Tensor& x,
+    const torch::Tensor& topk_ids,
+    const torch::Tensor& c_map,
+    const torch::Tensor& m_counts,
+    const torch::Tensor& offsets,
+    int64_t kind,
+    int64_t row_align,
+    int64_t align_elems,
+    torch::Tensor& out_q,
+    torch::Tensor& surface);
+void deepklox_act_quant(
+    const torch::Tensor& h,
+    const torch::Tensor& topk_ids,
+    const torch::Tensor& c_map,
+    const torch::Tensor& m_counts,
+    int64_t kind,
+    double swiglu_limit,
+    const torch::Tensor& offsets,
+    int64_t row_align,
+    int64_t align_elems,
+    torch::Tensor& out_q,
+    torch::Tensor& surface);
 
 void moe_sum_reduce(at::Tensor& input, at::Tensor& output, double routed_scaling_factor);
 

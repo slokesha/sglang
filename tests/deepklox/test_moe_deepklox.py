@@ -13,11 +13,10 @@ import os
 import sys
 
 import pytest
+import sgl_kernel.deepklox_scale_layout as layout_mod
 import sgl_kernel.moe as moe_mod
 import torch
 import torch.nn.functional as F
-
-import sgl_kernel.deepklox_scale_layout as layout_mod
 
 SCALE_ALIGN = 64  # B-scale N padding (deepklox::moe::kScaleAlign)
 # (row_align, base_align_bytes) of the A-scale surface: deepklox #847 and later,
@@ -131,6 +130,29 @@ def test_pack_a_scales_per_tensor(counts, a_layout):
     assert got.numel() == _reference_max_elems(rows, len(counts), 2, 1, a_layout)
     assert torch.equal(got[: expected.numel()], expected)
     assert not got[expected.numel() :].any()
+
+
+@pytest.mark.parametrize("elem_bytes", [1, 4])
+@pytest.mark.parametrize("scale_k", [1, 2, 7, 56])
+def test_a_surface_fits_any_counts(elem_bytes, scale_k, a_layout):
+    # The surface is sized before the counts exist, so every split of the rows
+    # over the experts must fit, the worst ones included.
+    torch.manual_seed(0)
+    for rows, E in [(0, 1), (1, 1), (1, 128), (63, 8), (300, 16), (2048, 288)]:
+        size = layout_mod.scale_a_max_elems(rows, E, scale_k, elem_bytes)
+        splits = [[rows] + [0] * (E - 1), [1] * min(rows, E) + [0] * (E - min(rows, E))]
+        if rows:
+            splits += [
+                torch.multinomial(torch.ones(E), rows, True)
+                .bincount(minlength=E)
+                .tolist()
+                for _ in range(20)
+            ]
+        for counts in splits:
+            used = sum(
+                layout_mod.scale_a_block_elems(c, scale_k, elem_bytes) for c in counts
+            )
+            assert used <= size, (rows, E, counts)
 
 
 @pytest.mark.parametrize("m", [1, 3, 4, 5, 63, 64, 65, 2049])
@@ -922,6 +944,10 @@ def test_fused_experts_mxfp4_fused_quant(
     from sgl_kernel import deepklox_moe_act_quant
 
     monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
+    # The unfused arm must be prepare_moe_input + unfused producers, not the
+    # default SYCL route path.
+    monkeypatch.setattr(moe_mod, "_deepklox_fusable", lambda *a: False)
+    calls = _spy_triton_producers(monkeypatch)
     torch.manual_seed(0)
     topk, E, intermediate = 4, 8, 256
     x = torch.randn(num_tokens, H, dtype=torch.bfloat16).xpu() * 0.5
@@ -947,7 +973,10 @@ def test_fused_experts_mxfp4_fused_quant(
             swiglu_limit=swiglu_limit,
         )
 
-    unfused, fused = run(False), run(True)
+    unfused = run(False)
+    assert calls == {"gather": 0, "act": 0}
+    fused = run(True)
+    assert calls == {"gather": int(gather), "act": int(act)}
     if not act:
         assert torch.equal(fused, unfused)
     else:
@@ -996,6 +1025,8 @@ def test_fused_experts_mxfp4_keep_all_rows(
     from sgl_kernel import deepklox_moe_act_quant
 
     monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
+    monkeypatch.setattr(moe_mod, "_deepklox_fusable", lambda *a: False)
+    calls = _spy_triton_producers(monkeypatch)
     topk, num_experts, intermediate = 6, 32, 256
     w1, w2, s1, s2 = _mxfp4_moe_weights(num_experts, intermediate, seed=0)
     x = torch.randn(num_tokens, H, dtype=torch.bfloat16).xpu() * 0.5
@@ -1022,7 +1053,11 @@ def test_fused_experts_mxfp4_keep_all_rows(
             w2_scale=s2,
         )
 
-    unfused, fused = run(False), run(True)
+    unfused = run(False)
+    assert calls == {"gather": 0, "act": 0}
+    fused = run(True)
+    # Every row is kept, so the producers run even when no route is local.
+    assert calls == {"gather": 1, "act": int(act)}
     if not act:
         assert torch.equal(fused, unfused)
     elif not unfused.any():  # EP with no local route: both paths leave zeros
@@ -1043,6 +1078,7 @@ def test_fused_experts_mxfp4_fused_quant_graph_replay(monkeypatch, ep):
     monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
     monkeypatch.setattr(deepklox_moe_act_quant, "_fused_act_quant", True)
     monkeypatch.setattr(deepklox_moe_act_quant, "_fused_gather_quant", True)
+    calls = _spy_triton_producers(monkeypatch)
     num_tokens, topk, num_experts, intermediate = 120, 6, 32, 256
     w1, w2, s1, s2 = _mxfp4_moe_weights(num_experts, intermediate, seed=0)
 
@@ -1086,6 +1122,8 @@ def test_fused_experts_mxfp4_fused_quant_graph_replay(monkeypatch, ep):
         load(i)
         eager.append(run().clone())
     torch.xpu.synchronize()
+    # The Triton producers, not the default SYCL route path, are under test.
+    assert calls == {"gather": len(inputs), "act": len(inputs)}
 
     load(0)
     for _ in range(3):
@@ -1404,6 +1442,590 @@ def test_cutlass_wrappers(backend, kind, act):
     )
 
 
+@requires_deepklox
+@pytest.mark.parametrize("swiglu_limit", [None, 0.25])
+@pytest.mark.parametrize(
+    "num_tokens,topk,E,drop",
+    [
+        (37, 2, 8, False),
+        (54, 8, 128, False),
+        (10, 8, 128, True),
+        (300, 4, 16, True),
+        (1024, 8, 16, True),
+    ],
+)
+@pytest.mark.parametrize("kind", ["fp8_block", "mxfp8", "mxfp4"])
+def test_fused_producers_match_unfused(
+    monkeypatch, kind, num_tokens, topk, E, drop, swiglu_limit
+):
+    # The fused scatter/activation + quant + pack kernels must hand deepklox
+    # the same operands as scatter, quantize and pack done separately.
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
+    x, w1, w2, topk_w, topk_ids, _ = _inputs(kind, num_tokens, topk, E)
+    if drop:  # expert parallelism: other ranks' experts are -1
+        topk_ids = torch.where(topk_ids < E // 2, topk_ids, -1)
+    q1, q2, s1, s2 = _packed_inputs(w1, w2)
+    opts = dict(swiglu_limit=swiglu_limit, routed_scaling_factor=2.5)
+
+    def run():
+        return _call_cutlass(
+            kind, x.xpu(), q1, q2, s1, s2, topk_w.xpu(), topk_ids.xpu(), **opts
+        )
+
+    fused = run()
+    monkeypatch.setattr(moe_mod, "_deepklox_fusable", lambda *a: False)
+    unfused = run()
+    assert torch.isfinite(unfused).all()
+    assert torch.equal(fused, unfused)
+
+
+@requires_deepklox
+@pytest.mark.parametrize("kind", ["fp8_block", "mxfp8", "mxfp4"])
+def test_fused_path_graph_replay(monkeypatch, kind):
+    # Serving replays a captured MoE with new routing each step, so the routing
+    # kernel must refresh the counts, offsets and surfaces rather than replay
+    # the captured ones.
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
+    num_tokens, topk, E = 54, 8, 128
+    x, w1, w2, topk_w, ids_a, _ = _inputs(kind, num_tokens, topk, E)
+    ids_b = _inputs(kind, num_tokens, topk, E, seed=1)[4]
+    ids_drop = torch.where(ids_b < E // 2, ids_b, -1)
+    q1, q2, s1, s2 = _packed_inputs(w1, w2)
+    x, topk_w = x.xpu(), topk_w.xpu()
+    static_ids = ids_a.xpu().clone()
+
+    def run(ids):
+        return _call_cutlass(kind, x, q1, q2, s1, s2, topk_w, ids)
+
+    run(static_ids)
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        out = run(static_ids)
+    for ids in (ids_b, ids_drop, ids_a):
+        static_ids.copy_(ids.xpu())
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.xpu.synchronize()
+        assert torch.equal(out, run(ids.xpu()))
+
+
+@requires_deepklox
+def test_fused_path_rejects_wider_output(monkeypatch):
+    # The fused combine writes a's dtype; a wider output stays on the unfused
+    # path, where moe_gemm rejects it instead of being half written.
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
+    x, w1, w2, topk_w, topk_ids, _ = _inputs("mxfp8", 16, 2, 8)
+    q1, q2, s1, s2 = _packed_inputs(w1, w2)
+    out = torch.empty(x.shape, dtype=torch.float32, device="xpu")
+    with pytest.raises(RuntimeError, match="bf16 output"):
+        _call_cutlass(
+            "mxfp8", x.xpu(), q1, q2, s1, s2, topk_w.xpu(), topk_ids.xpu(), output=out
+        )
+
+
+@requires_deepklox
+@pytest.mark.parametrize("kind", ["fp8_block", "mxfp8", "mxfp4"])
+def test_fused_path_honors_triton_combine(monkeypatch, kind):
+    # set_triton_combine(True) selects moe_combine, which may also write an
+    # FP8 target the SYCL combine knows nothing about. The spy combines with
+    # the SYCL op, so the run needs no Triton compiler.
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
+    x, w1, w2, topk_w, topk_ids, _ = _inputs(kind, 37, 2, 8)
+    q1, q2, s1, s2 = _packed_inputs(w1, w2)
+
+    def run():
+        return _call_cutlass(
+            kind, x.xpu(), q1, q2, s1, s2, topk_w.xpu(), topk_ids.xpu()
+        )
+
+    sycl = run()
+    calls = []
+
+    def spy(src, out, routes, weights, routed_scaling_factor=None):
+        calls.append(src.shape)
+        scale = 1.0 if routed_scaling_factor is None else routed_scaling_factor
+        torch.ops.sgl_kernel.apply_shuffle_mul_sum.default(
+            src, out, routes, scale, weights
+        )
+        return out
+
+    monkeypatch.setattr(moe_mod, "use_triton_combine", lambda: True)
+    monkeypatch.setattr(moe_mod, "moe_combine", spy)
+    assert torch.equal(run(), sycl)
+    assert len(calls) == 1
+
+
+@requires_deepklox
+@pytest.mark.parametrize("num_tokens", [1, 32])
+def test_fused_path_passes_num_tokens(monkeypatch, num_tokens):
+    # Both GEMMs get the token count, which bounds every expert's rows and lets
+    # small decode batches take deepklox's decode plan; it is a speed hint, so
+    # the output must equal the one without it.
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
+    x, w1, w2, topk_w, topk_ids, _ = _inputs("mxfp4", num_tokens, 8, 128)
+    q1, q2, s1, s2 = _packed_inputs(w1, w2)
+    import deepklox as dk
+
+    real, seen = dk.moe_gemm, []
+
+    def spy(*args, drop=False, **kwargs):
+        seen.append(kwargs.get("num_tokens"))
+        if drop:
+            kwargs.pop("num_tokens", None)
+        return real(*args, **kwargs)
+
+    def run(drop):
+        monkeypatch.setattr(dk, "moe_gemm", lambda *a, **k: spy(*a, drop=drop, **k))
+        return _call_cutlass(
+            "mxfp4", x.xpu(), q1, q2, s1, s2, topk_w.xpu(), topk_ids.xpu()
+        )
+
+    hinted = run(False)
+    assert seen == [num_tokens, num_tokens]
+    assert torch.equal(hinted, run(True))
+
+
+@pytest.mark.parametrize("act,gather", [(True, False), (False, True), (True, True)])
+def test_fused_quant_opt_in_keeps_mxfp4_on_triton_producers(monkeypatch, act, gather):
+    # set_moe_fused_quant(True) is a per-model choice of the Triton MXFP4
+    # producers (sglang: DeepSeek-V4.1); the default-on SYCL path must not
+    # override it. MXFP8 and FP8-block have no Triton producers and keep it.
+    from sgl_kernel import deepklox_moe_act_quant as aq
+
+    monkeypatch.setattr(aq, "_fused_act_quant", act)
+    monkeypatch.setattr(aq, "_fused_gather_quant", gather)
+    assert not moe_mod._deepklox_fusable("mxfp4", "silu", None, None)
+    assert moe_mod._deepklox_fusable("mxfp8", "silu", None, None)
+    assert moe_mod._deepklox_fusable("fp8_block", "silu", None, None)
+
+
+def _spy_triton_producers(monkeypatch):
+    """Count calls of the Triton MXFP4 producers the fused-quant tests target,
+    so a test cannot pass by running some other path for both of its arms."""
+    calls = {"gather": 0, "act": 0}
+    for key, name in (
+        ("gather", "gather_mxfp4_quant_deepklox"),
+        ("act", "swiglu_mxfp4_quant_deepklox"),
+    ):
+        real = getattr(moe_mod, name)
+
+        def spy(*args, _real=real, _key=key, **kwargs):
+            calls[_key] += 1
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(moe_mod, name, spy)
+    return calls
+
+
+@requires_xe3
+@pytest.mark.parametrize("op", ["scatter", "act"])
+@pytest.mark.parametrize("kind,width", [(0, 64), (2, 32), (2, 8)])
+def test_fused_producers_reject_wrong_row_width(op, kind, width):
+    # K = 32: MXFP8 rows are 32 bytes and MXFP4 rows 16. The kernels write at
+    # that stride whatever out_q.size(1) is, and moe_gemm reads K from it.
+    E, K, routes = 4, 32, 2
+    ids = torch.zeros(routes, dtype=torch.int32, device="xpu")
+    counts = torch.tensor([routes, 0, 0, 0], dtype=torch.int32, device="xpu")
+    c_map = torch.arange(routes, dtype=torch.int32, device="xpu")
+    offsets = torch.zeros(3 * E, dtype=torch.int32, device="xpu")
+    layout = layout_mod.deepklox_a_scale_layout()
+    surface = torch.empty(
+        layout_mod.scale_a_max_elems(routes, E, K // 32, 1),
+        dtype=torch.uint8,
+        device="xpu",
+    )
+    out_q = torch.empty(routes, width, dtype=torch.uint8, device="xpu")
+    align = layout.align_elems(1)
+    with pytest.raises(RuntimeError, match="out_q must be"):
+        if op == "scatter":
+            x = torch.zeros(routes, K, dtype=torch.bfloat16, device="xpu")
+            torch.ops.sgl_kernel.deepklox_scatter_quant.default(
+                x,
+                ids,
+                c_map,
+                counts,
+                offsets,
+                kind,
+                layout.row_align,
+                align,
+                out_q,
+                surface,
+            )
+        else:
+            h = torch.zeros(routes, 2 * K, dtype=torch.bfloat16, device="xpu")
+            torch.ops.sgl_kernel.deepklox_act_quant.default(
+                h,
+                ids,
+                c_map,
+                counts,
+                kind,
+                0.0,
+                offsets,
+                layout.row_align,
+                align,
+                out_q,
+                surface,
+            )
+
+
+@requires_xe3
+@pytest.mark.parametrize(
+    "tokens,topk,E,drop",
+    [
+        (1, 1, 4, False),
+        (54, 8, 128, False),
+        (300, 4, 16, True),
+        # From 49152 routes on, the tiled multi-work-group path.
+        (6143, 8, 256, False),
+        (6144, 8, 256, False),
+        (8192, 8, 288, True),
+        (16385, 10, 512, True),
+    ],
+)
+@pytest.mark.parametrize("scale_bytes", [1, 4])
+def test_moe_route_kernel(tokens, topk, E, drop, scale_bytes, a_layout):
+    # deepklox_moe_route: counts, the experts' first rows and their blocks'
+    # first entries in both GEMMs' surfaces, and a c_map that gives every
+    # expert's routes exactly its rows, on both the one-work-group and the
+    # tiled path.
+    torch.manual_seed(0)
+    ids = torch.topk(torch.rand(tokens, E), topk).indices.to(torch.int32)
+    if drop:
+        ids = torch.where(ids < E // 2, ids, -1)
+    flat = ids.reshape(-1)
+    counts, c_map = torch.empty(E, dtype=torch.int32), torch.empty(
+        flat.numel(), dtype=torch.int32
+    )
+    offsets = torch.empty((3, E), dtype=torch.int32)
+    scale_k1, scale_k2 = 56, 3
+    row_align, base_align_bytes = a_layout
+    align = max(1, base_align_bytes // scale_bytes)
+    out = [t.xpu() for t in (counts, c_map, offsets)]
+    torch.ops.sgl_kernel.deepklox_moe_route.default(
+        flat.xpu(), scale_k1, scale_k2, row_align, align, *out
+    )
+    counts, c_map, offsets = (t.cpu() for t in out)
+
+    ref = torch.bincount(flat[flat >= 0], minlength=E).to(torch.int32)
+    assert torch.equal(counts, ref)
+    padded = (ref + row_align - 1) // row_align * row_align
+    assert torch.equal(offsets[0], torch.cumsum(ref, 0) - ref)
+    for slot, scale_k in ((1, scale_k1), (2, scale_k2)):
+        block = (padded * scale_k + align - 1) // align * align
+        assert torch.equal(offsets[slot], (torch.cumsum(block, 0) - block).int())
+    assert torch.equal(c_map[flat < 0], torch.full_like(c_map[flat < 0], -1))
+    for e in range(E):
+        rows = c_map[flat == e].sort().values
+        start = int(offsets[0, e])
+        assert torch.equal(
+            rows, torch.arange(start, start + int(ref[e]), dtype=torch.int32)
+        )
+
+
+def _fused_ops_vs_unfused(quant, dtype, layout, swiglu_limit=None):
+    """deepklox_moe_route + deepklox_scatter_quant / deepklox_act_quant against
+    the unfused path (row scatter or SiLU, _deepklox_quantize_a,
+    _deepklox_pack_a_scales) under `layout`; asserts both GEMMs' quantized rows
+    and A-scale surfaces match byte for byte up to the last expert's block."""
+    torch.manual_seed(0)
+    tokens, topk, E, K, inter = 37, 4, 16, 256, 128
+    kind = moe_mod._DEEPKLOX_FUSED_KINDS[quant]
+    x = (torch.randn(tokens, K) * 0.5).to(dtype).xpu()
+    ids = torch.topk(torch.rand(tokens, E), topk).indices.to(torch.int32)
+    ids = torch.where(ids < E - 3, ids, -1).reshape(-1).contiguous().xpu()
+    routes = ids.numel()
+    layout_mod.set_deepklox_a_scale_layout(layout)
+    try:
+        scale_k1, scale_bytes = moe_mod._deepklox_scale_k_and_bytes(K, quant)
+        scale_k2, _ = moe_mod._deepklox_scale_k_and_bytes(inter, quant)
+        row_align, align = layout.row_align, layout.align_elems(scale_bytes)
+        counts = torch.empty(E, dtype=torch.int32, device="xpu")
+        c_map = torch.empty(routes, dtype=torch.int32, device="xpu")
+        offsets = torch.empty((3, E), dtype=torch.int32, device="xpu")
+        torch.ops.sgl_kernel.deepklox_moe_route.default(
+            ids, scale_k1, scale_k2, row_align, align, counts, c_map, offsets
+        )
+        rows = int(counts.sum())
+        keep = c_map >= 0
+        token_of = torch.arange(routes, device="xpu") // topk
+        h = (torch.randn(rows, 2 * inter) * 2).to(dtype).xpu()
+        cases = []
+        for slot, width in ((1, K), (2, inter)):
+            a_q, surface = moe_mod._deepklox_fused_a(
+                rows, width, quant, E, layout, "xpu"
+            )
+            if slot == 1:
+                torch.ops.sgl_kernel.deepklox_scatter_quant.default(
+                    x, ids, c_map, counts, offsets, kind, row_align, align, a_q, surface
+                )
+                src = torch.empty(rows, K, dtype=dtype, device="xpu")
+                src[c_map[keep].long()] = x[token_of[keep]]
+            else:
+                torch.ops.sgl_kernel.deepklox_act_quant.default(
+                    h,
+                    ids,
+                    c_map,
+                    counts,
+                    kind,
+                    0.0 if swiglu_limit is None else swiglu_limit,
+                    offsets,
+                    row_align,
+                    align,
+                    a_q,
+                    surface,
+                )
+                src = moe_mod._moe_unfused_activation(
+                    h, "silu", None, None, swiglu_limit
+                )
+            ref_q, ref_scale = moe_mod._deepklox_quantize_a(src, quant)
+            ref_surface = moe_mod._deepklox_pack_a_scales(ref_scale, counts)
+            # The fused ops write every expert's block; the tail past the last
+            # block is moe_gemm's to ignore.
+            scale_k = scale_k1 if slot == 1 else scale_k2
+            used = int(offsets[slot, -1]) + int(
+                layout_mod.scale_a_block_elems(
+                    int(counts[-1]), scale_k, scale_bytes, layout
+                )
+            )
+            cases.append(
+                (slot, a_q, ref_q, surface[:used], ref_surface.reshape(-1)[:used])
+            )
+    finally:
+        layout_mod.set_deepklox_a_scale_layout(None)
+    for slot, a_q, ref_q, surface, ref_surface in cases:
+        assert torch.equal(a_q.view(torch.uint8), ref_q.view(torch.uint8)), slot
+        assert torch.equal(_as_bytes(surface), _as_bytes(ref_surface)), slot
+
+
+@requires_xe3
+@pytest.mark.parametrize(
+    "row_align,base_align_bytes,legacy",
+    [(4, 64, False), (64, 1, True), (4, 128, False), (8, 96, False), (3, 1, False)],
+)
+@pytest.mark.parametrize("quant", ["mxfp8", "fp8_block", "mxfp4"])
+def test_fused_ops_take_any_positive_layout(quant, row_align, base_align_bytes, legacy):
+    # The fused producers pack whatever geometry the installed deepklox reports,
+    # as deepklox_pack_a_scales does, so a larger XE3_SCALE_BASE_ALIGN_BYTES (or
+    # any other positive layout) keeps the fused path instead of failing it.
+    layout = layout_mod.DeepkloxAScaleLayout(row_align, base_align_bytes, legacy)
+    _fused_ops_vs_unfused(quant, torch.bfloat16, layout)
+
+
+@requires_xe3
+@pytest.mark.parametrize("swiglu_limit", [None, 1.0])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("quant", ["mxfp8", "fp8_block", "mxfp4"])
+def test_fused_ops_match_standalone_kernels(quant, dtype, swiglu_limit):
+    # The producers take fp16 as well as bf16 (dispatch_moe_quant, and
+    # moe_silu_mul's half arithmetic), but the wrappers only hand them bf16:
+    # check both dtypes, plain and clamped SiLU, against the standalone
+    # scatter / silu_and_mul(_clamp) + quantize + pack kernels directly.
+    _fused_ops_vs_unfused(
+        quant, dtype, layout_mod.deepklox_a_scale_layout(), swiglu_limit
+    )
+
+
+def _check_routing(ids, counts, c_map, offsets):
+    """counts / offsets[0] / c_map are a valid routing of ids: per-expert counts,
+    exclusive row starts, every local route a distinct row in its expert's
+    range (rows within an expert come in atomic order) and -1 for the rest."""
+    E = counts.numel()
+    local = (ids >= 0) & (ids < E)
+    ref = torch.bincount(ids[local].long(), minlength=E).to(torch.int32)
+    assert torch.equal(counts, ref)
+    assert torch.equal(offsets[0], (torch.cumsum(ref, 0) - ref).int())
+    assert (c_map[~local] == -1).all()
+    rows, e = c_map[local].long(), ids[local].long()
+    assert torch.equal(rows.sort().values, torch.arange(int(ref.sum())))
+    start = offsets[0].long()[e]
+    assert ((rows >= start) & (rows < start + ref.long()[e])).all()
+
+
+@requires_xe3
+def test_moe_route_tiled_graph_replay():
+    # From 49152 routes deepklox_moe_route zeroes the counts, takes a fresh
+    # `next` workspace and runs count / scan / assign launches. Captured once,
+    # every replay with new (and dropped) ids must rebuild all three outputs.
+    tokens, topk, E = 6144, 8, 256
+    assert tokens * topk >= 49152
+    scale_k1, scale_k2 = 56, 3
+    layout = layout_mod.deepklox_a_scale_layout()
+    row_align, align = layout.row_align, layout.align_elems(1)
+
+    def make_ids(seed, drop):
+        g = torch.Generator().manual_seed(seed)
+        ids = torch.topk(torch.rand(tokens, E, generator=g), topk).indices
+        if drop:  # expert parallelism: other ranks' experts are -1
+            ids = torch.where(ids < E // 2, ids, -1)
+        return ids.to(torch.int32).reshape(-1).contiguous()
+
+    static_ids = make_ids(0, False).xpu()
+    counts = torch.empty(E, dtype=torch.int32, device="xpu")
+    c_map = torch.empty(static_ids.numel(), dtype=torch.int32, device="xpu")
+    offsets = torch.empty((3, E), dtype=torch.int32, device="xpu")
+
+    def route():
+        torch.ops.sgl_kernel.deepklox_moe_route.default(
+            static_ids, scale_k1, scale_k2, row_align, align, counts, c_map, offsets
+        )
+
+    route()
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        route()
+    for seed, drop in ((1, False), (2, True), (0, False), (3, True)):
+        ids = make_ids(seed, drop)
+        static_ids.copy_(ids.xpu())
+        for t in (counts, c_map, offsets):
+            t.fill_(-7)
+        graph.replay()
+        torch.xpu.synchronize()
+        _check_routing(ids, counts.cpu(), c_map.cpu(), offsets.cpu())
+
+
+@requires_xe3
+@pytest.mark.parametrize("op", ["scatter", "act"])
+@pytest.mark.parametrize("bad", ["surface", "offsets", "row_align"])
+def test_fused_producers_reject_small_buffers(op, bad, a_layout):
+    # Undersized surfaces or offsets would be written or read out of bounds,
+    # and a non-positive layout has no geometry at all.
+    E, K, routes = 4, 32, 1
+    ids = torch.zeros(routes, dtype=torch.int32, device="xpu")
+    counts = torch.tensor([1, 0, 0, 0], dtype=torch.int32, device="xpu")
+    c_map = torch.zeros(routes, dtype=torch.int32, device="xpu")
+    offsets = torch.zeros(
+        3 * E if bad != "offsets" else 2 * E, dtype=torch.int32, device="xpu"
+    )
+    row_align, base_align_bytes = a_layout
+    size = layout_mod.scale_a_max_elems(routes, E, K // 32, 1)
+    surface = torch.empty(
+        size if bad != "surface" else size - 1, dtype=torch.uint8, device="xpu"
+    )
+    out_q = torch.empty(routes, K, dtype=torch.uint8, device="xpu")
+    rows_arg = row_align if bad != "row_align" else 0
+    align_elems = max(1, base_align_bytes)
+    with pytest.raises(RuntimeError, match=bad):
+        if op == "scatter":
+            x = torch.zeros(routes, K, dtype=torch.bfloat16, device="xpu")
+            torch.ops.sgl_kernel.deepklox_scatter_quant.default(
+                x, ids, c_map, counts, offsets, 0, rows_arg, align_elems, out_q, surface
+            )
+        else:
+            h = torch.zeros(routes, 2 * K, dtype=torch.bfloat16, device="xpu")
+            torch.ops.sgl_kernel.deepklox_act_quant.default(
+                h,
+                ids,
+                c_map,
+                counts,
+                0,
+                0.0,
+                offsets,
+                rows_arg,
+                align_elems,
+                out_q,
+                surface,
+            )
+
+
+@pytest.mark.parametrize("limit", [0.0, -1.0, float("nan")])
+def test_invalid_swiglu_limit_rejected(limit):
+    # The fused kernels read <= 0 as "no clamp"; the entry points must reject it.
+    with pytest.raises(ValueError, match="swiglu_limit must be positive"):
+        moe_mod._validate_moe_activation("silu", None, None, limit)
+
+
+def test_prepare_moe_b_scales_mn_major_layout():
+    grid = torch.randint(0, 255, (3, 96, 8), dtype=torch.uint8)
+    mn = moe_mod.prepare_moe_b_scales_mn_major(grid)
+    assert torch.equal(mn, grid)
+    assert mn.transpose(1, 2).is_contiguous()
+    assert moe_mod._is_mn_major(mn) and not moe_mod._is_mn_major(grid)
+
+
+@pytest.mark.parametrize("sglang_transposed", [False, True])
+@pytest.mark.parametrize("kind", ["mxfp8", "mxfp4"])
+def test_native_mn_major_b_scales(monkeypatch, kind, sglang_transposed):
+    # Scales stored MN-major at load skip the native kernels' per-call
+    # transpose, and must not change a bit of the output.
+    if not _xe3p():
+        pytest.skip("needs an Xe3P XPU")
+    # run_deepklox_tests.sh runs this module with USE_DEEPKLOX=1, under which
+    # the unpacked inputs below are rejected before either native GEMM runs.
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: False)
+    if kind == "mxfp4" and sglang_transposed:
+        pytest.skip("cutlass_fused_experts_mxfp4 takes no transposed views")
+    # An intermediate size of H / 4: at the module's 2 * I == H the wrapper
+    # cannot tell sglang's transposed weights from natural ones.
+    torch.manual_seed(0)
+    quant, _ = _KINDS[kind]
+    x = torch.randn(37, H, dtype=torch.bfloat16) * 0.5
+    w1 = quant(torch.randn(8, H // 2, H) * 0.05)
+    w2 = quant(torch.randn(8, H, H // 4) * 0.05)
+    topk_w, topk_ids = torch.topk(torch.softmax(torch.randn(37, 8), -1), 2)
+    topk_ids = topk_ids.to(torch.int32)
+    q1, q2 = w1[0].xpu(), w2[0].xpu()
+    if kind == "mxfp4":
+        q1, q2 = q1.view(torch.uint8), q2.view(torch.uint8)
+    s1, s2 = w1[1].xpu(), w2[1].xpu()
+    view = (lambda t: t.transpose(1, 2)) if sglang_transposed else (lambda t: t)
+
+    def run(a, b):
+        return _call_cutlass(
+            kind,
+            x.xpu(),
+            view(q1),
+            view(q2),
+            view(a),
+            view(b),
+            topk_w.xpu(),
+            topk_ids.xpu(),
+        )
+
+    ref = run(s1, s2)
+    got = run(*(moe_mod.prepare_moe_b_scales_mn_major(s) for s in (s1, s2)))
+    assert torch.isfinite(ref).all()
+    assert torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("kind", ["mxfp8", "mxfp4"])
+def test_native_strided_b_scales(monkeypatch, kind):
+    # Scales that are neither contiguous nor MN-major, as a tensor-parallel
+    # slice along N gives, must read as their values: the native per-call
+    # transpose used to read them as dense row-major.
+    if not _xe3p():
+        pytest.skip("needs an Xe3P XPU")
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: False)
+    torch.manual_seed(0)
+    quant, _ = _KINDS[kind]
+    x = torch.randn(37, H, dtype=torch.bfloat16) * 0.5
+    w1 = quant(torch.randn(8, H // 2, H) * 0.05)
+    w2 = quant(torch.randn(8, H, H // 4) * 0.05)
+    topk_w, topk_ids = torch.topk(torch.softmax(torch.randn(37, 8), -1), 2)
+    topk_ids = topk_ids.to(torch.int32)
+    q1, q2 = w1[0].xpu(), w2[0].xpu()
+    if kind == "mxfp4":
+        q1, q2 = q1.view(torch.uint8), q2.view(torch.uint8)
+    s1, s2 = w1[1].xpu(), w2[1].xpu()
+
+    def sliced(s):
+        # s as the first N rows of an [E, 2N, K/32] grid.
+        full = torch.cat(
+            [s, torch.randint_like(s.view(torch.uint8), 100, 140).view(s.dtype)], 1
+        )
+        view = full[:, : s.shape[1]]
+        assert not view.is_contiguous() and not moe_mod._is_mn_major(view)
+        return view
+
+    def run(a, b):
+        return _call_cutlass(kind, x.xpu(), q1, q2, a, b, topk_w.xpu(), topk_ids.xpu())
+
+    ref = run(s1, s2)
+    assert torch.isfinite(ref).all()
+    assert torch.equal(run(sliced(s1), sliced(s2)), ref)
+
+
 _SITU_CASES = [k for k in _ACTIVATIONS if k.startswith("situ")]
 
 
@@ -1483,6 +2105,9 @@ def _as_bytes(t: torch.Tensor) -> torch.Tensor:
         [40, 0, 3, 0, 70, 0, 0, 0],
         [16] * 64,
         [0] * 120 + [100] * 8,
+        # Decode at 128 experts, where most work-groups find no rows.
+        [8] * 54 + [0] * 74,
+        [0] * 96 + [3] * 16 + [2] * 16,
     ],
 )
 @pytest.mark.parametrize("kind", ["fp8_block", "mxfp8", "mxfp4", "fp8_tensor"])
@@ -1502,6 +2127,32 @@ def test_pack_kernel_matches_reference(kind, counts, a_layout):
     ref = moe_mod._deepklox_pack_a_scales(a_scale, m_counts)
     got = moe_mod._deepklox_pack_a_scales(a_scale.xpu(), m_counts.xpu()).cpu()
     assert got.shape == ref.shape and got.dtype == ref.dtype
+    assert torch.equal(_as_bytes(got), _as_bytes(ref))
+
+
+@requires_xe3
+@pytest.mark.parametrize("row_align,base_align_bytes", [(4, 128), (8, 96), (3, 1)])
+@pytest.mark.parametrize("kind", ["fp8_block", "mxfp8"])
+def test_pack_kernel_takes_any_positive_layout(kind, row_align, base_align_bytes):
+    # deepklox_pack_a_scales packs the geometry the installed deepklox reports,
+    # e.g. a larger XE3_SCALE_BASE_ALIGN_BYTES, not only powers of two up to 64.
+    torch.manual_seed(0)
+    counts = [3, 0, 70, 5, 1, 0, 9, 12]
+    m_counts = torch.tensor(counts, dtype=torch.int32)
+    if kind == "fp8_block":
+        a_scale = torch.rand(sum(counts), 16) + 0.5
+    else:
+        a_scale = torch.randint(1, 255, (sum(counts), 64), dtype=torch.uint8).view(
+            torch.float8_e8m0fnu
+        )
+    layout_mod.set_deepklox_a_scale_layout(
+        layout_mod.DeepkloxAScaleLayout(row_align, base_align_bytes, False)
+    )
+    try:
+        ref = moe_mod._deepklox_pack_a_scales(a_scale, m_counts)
+        got = moe_mod._deepklox_pack_a_scales(a_scale.xpu(), m_counts.xpu()).cpu()
+    finally:
+        layout_mod.set_deepklox_a_scale_layout(None)
     assert torch.equal(_as_bytes(got), _as_bytes(ref))
 
 

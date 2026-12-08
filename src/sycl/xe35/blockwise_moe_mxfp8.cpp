@@ -331,7 +331,12 @@ SGL_KERNEL_EXPORT void fp8_blockwise_scaled_grouped_mm(
       // uint8 A-scales + uint8 B-scales (both transposed on device).
       auto opts_u8 = torch::TensorOptions().dtype(torch::kUInt8).device(a.device());
       scales_a_t_keep_alive = torch::zeros({E, scale_cols, padded_max_m}, opts_u8);
-      scales_b_t_keep_alive = torch::empty({E, scale_cols, N}, opts_u8);
+      const bool b_scales_mn_major = at::native::xpu::moe_b_scales_are_mn_major(scales_b, N, scale_cols);
+      // The transpose reads dense row-major [E, N, K/32]; other strides (e.g. a
+      // tensor-parallel slice along N) would be read as if dense, so copy them.
+      const torch::Tensor scales_b_row_major = b_scales_mn_major ? scales_b : scales_b.contiguous();
+      scales_b_t_keep_alive =
+          b_scales_mn_major ? scales_b.transpose(1, 2) : torch::empty({E, scale_cols, N}, opts_u8);
 
       launch_u8_scale_build_pointers_and_transpose_scales_flat(
           q, E, padded_max_m, scale_cols, N,
@@ -351,10 +356,12 @@ SGL_KERNEL_EXPORT void fp8_blockwise_scaled_grouped_mm(
           scales_a.stride(0),
           scales_a_t_keep_alive.stride(0));
 
-      launch_u8_transpose_b_scales(
-          q, E, N, scale_cols,
-          scales_b.data_ptr<uint8_t>(),
-          scales_b_t_keep_alive.data_ptr<uint8_t>());
+      if (!b_scales_mn_major) {
+        launch_u8_transpose_b_scales(
+            q, E, N, scale_cols,
+            scales_b_row_major.data_ptr<uint8_t>(),
+            scales_b_t_keep_alive.data_ptr<uint8_t>());
+      }
     } else {
       // fp32 A-scales only (B-scales stay untransposed for FP8 row-major).
       auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(a.device());
