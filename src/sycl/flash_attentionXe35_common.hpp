@@ -706,6 +706,12 @@ use_kv_split_decode_tile(int head_dim, int page_size, int total_rows, bool is_lo
          batch * num_heads_kv <= 128;
 }
 
+// Whether FP8 page-64 decode runs the 8-row Q tile over one 64-token page (the KV-split tile
+// above needs 128-token pages). Shared by the kernel dispatch and the host split heuristic.
+inline bool use_fp8_p64_decode_tile(bool is_fp8, int head_dim, int page_size, int total_rows, bool is_local) {
+  return is_fp8 && head_dim == 128 && page_size == 64 && total_rows <= 8 && !is_local;
+}
+
 // Whether bf16 paged single-token decode runs the GQA decode tile
 // (xe_fmha_fwd_decode_splitkv_kernel.hpp): all query heads of a KV head (GQA group <= 8)
 // form the 8 rows of one DPAS tile, one subgroup per work-group, and the cache is cut into
@@ -1133,6 +1139,21 @@ void dispatch_xe3_kernel(
             XE35_RUN(false, false, 1, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
         }
         return;
+      }
+      // FP8 page-64 decode: one subgroup per (batch, kv head) on an 8-row Q tile instead of the
+      // 128-row tile below, where 7 of 8 subgroups compute padding rows and re-read each K/V tile.
+      if constexpr (!std::is_same_v<Element, cutlass::bfloat16_t>) {
+        if (use_fp8_p64_decode_tile(true, HeadDim, page_size, total_rows, is_local)) {
+          using ShapeQK = Shape<_8, _64, _128>;
+          using ShapePV = Shape<_8, _64, _64>;
+          using ShapeOut = Shape<_8, _128>;
+          using SubgroupLayoutQK = Layout<Shape<_1, _1, _1>>;
+          if (is_causal)
+            XE35_RUN(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+          else
+            XE35_RUN(false, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+          return;
+        }
       }
       if (page_size >= 128 && total_rows <= 64) {
         if constexpr (std::is_same_v<Element, cutlass::bfloat16_t>) {

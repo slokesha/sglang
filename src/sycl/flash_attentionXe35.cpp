@@ -239,7 +239,9 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     // The KV-split decode tile saturates DRAM with far fewer work-groups (bf16 ~16, fp8 ~64).
     const bool kv_split_tile = xe35_fmha::use_kv_split_decode_tile(
         head_dim, page_size, num_heads_q / num_heads_kv * max_seqlen_q, is_local, batch, num_heads_kv);
-    const int target_wgs = kv_split_tile ? (is_fp8 ? 64 : 16) : 128;
+    const bool fp8_p64_tile = xe35_fmha::use_fp8_p64_decode_tile(
+        is_fp8, head_dim, page_size, num_heads_q / num_heads_kv * max_seqlen_q, is_local);
+    const int target_wgs = kv_split_tile ? (is_fp8 ? 64 : 16) : fp8_p64_tile ? 64 : 128;
     auto get_num_splits = [target_wgs](int batch_size, int num_heads_kv, int max_seqlen_k) {
       const int cur_parallel_d = batch_size * num_heads_kv;
       const int total_blocks = (max_seqlen_k + 63) / 64;
