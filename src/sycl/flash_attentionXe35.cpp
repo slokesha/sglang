@@ -53,16 +53,22 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
   const bool has_rotary = rotary_cos_.has_value() || rotary_sin_.has_value();
   TORCH_CHECK(!(has_rotary && is_rotary_interleaved), "flash_attentionXe35: rotary interleaving is not supported");
   auto q_dtype = q.scalar_type();
-  const bool is_fp8 = q_dtype == at::ScalarType::Float8_e4m3fn || q_dtype == at::ScalarType::Float8_e5m2;
+  const auto kv_dtype = k.scalar_type();
+  // is_fp8: fp8 KV cache. bf16q_fp8kv: bf16 Q over an fp8 KV cache (paged decode only).
+  const bool is_fp8 = kv_dtype == at::ScalarType::Float8_e4m3fn || kv_dtype == at::ScalarType::Float8_e5m2;
+  const bool bf16q_fp8kv = is_fp8 && q_dtype == at::ScalarType::BFloat16;
   TORCH_CHECK(
-      q_dtype == at::ScalarType::BFloat16 || is_fp8,
+      q_dtype == at::ScalarType::BFloat16 || q_dtype == kv_dtype,
       "flash_attentionXe35: only bf16, float8_e4m3fn, and float8_e5m2 are supported");
   TORCH_CHECK(!(is_fp8 && sinks_.has_value()), "flash_attentionXe35: FP8 does not support sinks");
-  TORCH_CHECK(k.scalar_type() == q_dtype && v.scalar_type() == q_dtype, "flash_attentionXe35: q/k/v dtype mismatch");
+  TORCH_CHECK(
+      (kv_dtype == q_dtype || bf16q_fp8kv) && v.scalar_type() == kv_dtype, "flash_attentionXe35: q/k/v dtype mismatch");
   const bool has_all_descales = q_descale_.has_value() && k_descale_.has_value() && v_descale_.has_value();
   const bool has_any_descale = q_descale_.has_value() || k_descale_.has_value() || v_descale_.has_value();
   TORCH_CHECK(
-      is_fp8 ? has_all_descales : !has_any_descale,
+      bf16q_fp8kv ? (k_descale_.has_value() && v_descale_.has_value())
+      : is_fp8    ? has_all_descales
+                  : !has_any_descale,
       "flash_attentionXe35: FP8 requires q/k/v descale; bf16 does not accept descale");
 
   float q_descale = 1.0f;
@@ -82,7 +88,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
         dev_ptr = descale.data_ptr<float>();
       }
     };
-    read_descale(q_descale_.value(), "q_descale", q_descale, descale_ptrs.q);
+    if (!bf16q_fp8kv) read_descale(q_descale_.value(), "q_descale", q_descale, descale_ptrs.q);
     read_descale(k_descale_.value(), "k_descale", k_descale, descale_ptrs.k);
     read_descale(v_descale_.value(), "v_descale", v_descale, descale_ptrs.v);
   }
@@ -209,10 +215,17 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     out_dense = at::zeros({total_q, num_heads_q, head_dim}, opts);
   }
 
+  TORCH_CHECK(
+      !bf16q_fp8kv || (is_paged && max_seqlen_q == 1 &&
+                       xe35_fmha::use_fp8_p64_decode_tile(
+                           true, head_dim, page_size, num_heads_q / num_heads_kv, is_local)),
+      "flash_attentionXe35: bf16 q with an fp8 KV cache is only supported by the page-64 decode tile");
+  TORCH_CHECK(!bf16q_fp8kv || !q_descale_.has_value(), "flash_attentionXe35: bf16 q does not take a q_descale");
+
   Xe35DispatchFn* dispatch;
   if (is_paged) {
     dispatch =
-        max_seqlen_q == 1 ? get_xe35_decode_dispatch(head_dim, q_dtype) : get_xe35_prefill_dispatch(head_dim, q_dtype);
+        max_seqlen_q == 1 ? get_xe35_decode_dispatch(head_dim, kv_dtype) : get_xe35_prefill_dispatch(head_dim, kv_dtype);
   } else {
     TORCH_CHECK(!is_fp8, "flash_attentionXe35: non-paged FP8 is not supported");
     if (max_seqlen_q == 1) {
@@ -266,9 +279,13 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
                                  ? max_seqlen_k
                                  : (is_paged ? num_pages_per_seq * page_size : static_cast<int>(k.size(0) / batch));
     num_kv_splits = get_num_splits(batch, num_heads_kv, effective_seqlen_k);
+    if (bf16q_fp8kv) {
+      num_kv_splits =
+          xe35_fmha::choose_decode_kv_splits(batch * num_heads_kv, std::max(1, (effective_seqlen_k + 63) / 64));
+    }
     // Bf16 paged decode on the GQA decode tile uses its own heuristic (choose_decode_kv_splits).
     if (xe35_fmha::use_gqa_decode_tile(
-            q_dtype == at::ScalarType::BFloat16,
+            kv_dtype == at::ScalarType::BFloat16,
             is_paged,
             head_dim,
             page_size,

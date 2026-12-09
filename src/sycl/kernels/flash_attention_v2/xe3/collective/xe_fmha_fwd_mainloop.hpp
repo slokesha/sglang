@@ -88,6 +88,11 @@ uint32_t subgroup_any_less(float const& /*lhs*/, float const& /*rhs*/) {
   CUTE_INVALID_CONTROL_PATH("subgroup_any_less requires Intel Xe SYCL device target");
 }
 #endif
+
+// F8kvF16mma: reorder() already widened the fp8 K/V fragment; per-tensor K/V scales are
+// folded into the softmax scale and the epilogue (PerTensorScale), so nothing is left to do.
+template <class Frag>
+CUTLASS_DEVICE void dequantize(Frag&, float) {}
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 template <
@@ -207,6 +212,9 @@ struct FMHAFwdMainloop<
       conditional_t<is_void_v<TiledCopyV_>, decltype(make_block_2d_copy_B(TiledMMAPV{}, TensorV2D{})), TiledCopyV_>;
   static constexpr bool BlockScale = BlockScale_;
   static constexpr bool F8kvF16mma = F8kvF16mma_;
+  static constexpr bool NarrowQToHalf = F8kvF16mma_ &&
+                                        cute::is_same_v<typename TensorQ_::element_type, cutlass::bfloat16_t> &&
+                                        cute::is_same_v<typename TiledMMAQK_::ValTypeA, cutlass::half_t>;
   static constexpr bool PerTensorScale = PerTensorScale_;
 
   using TensorScaleQ = TensorScaleQ_;
@@ -698,6 +706,33 @@ struct FMHAFwdMainloop<
     for (int d = 0; d < DTiles; d++) {
       copy(copy_q, tQgQ(_, _, _, d), tQrQ);
       reorder(tQrQ, tSrQ_arr[d]);
+    }
+    // bf16 Q into fp16 MMAs: if the subgroup's |Q| max is outside [2^-6, 2^16), scale Q by
+    // 2^-q_shift before narrowing and fold 2^q_shift back into the softmax scale.
+    [[maybe_unused]] int q_shift = 0;
+    if constexpr (NarrowQToHalf) {
+      float q_amax = 0.f;
+      CUTLASS_PRAGMA_UNROLL
+      for (int d = 0; d < DTiles; d++) {
+        copy(copy_q, tQgQ(_, _, _, d), tQrQ);
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < tQrQ.size(); i++) {
+          q_amax = sycl::fmax(q_amax, sycl::fabs(static_cast<float>(tQrQ(i))));
+        }
+      }
+      q_amax = sycl::reduce_over_group(get_sub_group(), q_amax, sycl::maximum<float>());
+      if (sycl::isfinite(q_amax) && q_amax != 0.f && (q_amax >= 65536.f || q_amax < 0.015625f)) {
+        q_shift = sycl::ilogb(q_amax) - 14;
+        CUTLASS_PRAGMA_UNROLL
+        for (int d = 0; d < DTiles; d++) {
+          copy(copy_q, tQgQ(_, _, _, d), tQrQ);
+          CUTLASS_PRAGMA_UNROLL
+          for (int i = 0; i < tQrQ.size(); i++) {
+            tQrQ(i) = ElementQ(sycl::ldexp(static_cast<float>(tQrQ(i)), -q_shift));
+          }
+          reorder(tQrQ, tSrQ_arr[d]);
+        }
+      }
     }
 
     std::array<int, Stages + 2> kv_tile_window{};
@@ -1199,6 +1234,9 @@ struct FMHAFwdMainloop<
       ElementS qk_scale = params.scale;
       if constexpr (PerTensorScale) {
         qk_scale = params.scale * ElementS(scale_q) * ElementS(scale_k);
+      }
+      if constexpr (NarrowQToHalf) {
+        if (q_shift != 0) qk_scale = ElementS(sycl::ldexp(static_cast<float>(qk_scale), q_shift));
       }
 
       // BF16: enable preload_v only for decode (BLK_K>=128 compact tile) to avoid

@@ -86,6 +86,25 @@ def _maybe_quantize_q_for_fp8_kv(q, q_descale, kv_dtype):
     return q, q_descale
 
 
+def bf16q_fp8kv_decode_supported(q, q_descale, k_cache, page_table, max_seqlen_q, cu_seqlens_q, window_size, sinks):
+    # Paged single-token fp8-KV decode the kernel runs with bf16 q (mirrors use_fp8_p64_decode_tile).
+    if q.dtype != torch.bfloat16 or q_descale is not None or sinks is not None:
+        return False
+    if k_cache.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
+        return False
+    if page_table is None or k_cache.dim() != 4 or k_cache.shape[1] != 64:
+        return False
+    if q.shape[-1] != 128 or q.shape[-2] % k_cache.shape[2] != 0:
+        return False
+    if q.shape[-2] // k_cache.shape[2] > 8:
+        return False
+    if window_size[0] >= 0 or window_size[1] >= 0:
+        return False
+    if cu_seqlens_q is None:
+        return q.dim() == 4 and q.shape[1] == 1
+    return max_seqlen_q == 1
+
+
 def maybe_contiguous(x):
     return x.contiguous() if x is not None and x.stride(-1) != 1 else x
 
@@ -330,7 +349,10 @@ def _flash_attn_with_kvcache_legacy(
         )
         cache_seqlens = maybe_contiguous(cache_seqlens)
 
-    q, q_descale = _maybe_quantize_q_for_fp8_kv(q, q_descale, k_cache.dtype)
+    if not bf16q_fp8kv_decode_supported(
+        q, q_descale, k_cache, page_table, max_seqlen_q, cu_seqlens_q, window_size, sinks
+    ):
+        q, q_descale = _maybe_quantize_q_for_fp8_kv(q, q_descale, k_cache.dtype)
 
     # The paged decode kernel has no page_size == 1 variant (only 64/128), so
     # gather the scattered per-token cache slots into a dense ragged buffer and

@@ -124,9 +124,11 @@ inline int choose_decode_kv_splits(int slots, int max_tiles) {
   return std::max(1, splits);
 }
 
-template <class Element, class OutputElement = Element>
+template <class Element, class OutputElement = Element, class ElementKV_ = Element, class ElementMma_ = Element>
 struct Xe3FmhaConfig {
   using ElementInput = Element;
+  using ElementKV = ElementKV_;
+  using ElementMma = ElementMma_;
   using ElementOutput = OutputElement;
   using ElementScale = float;
 
@@ -181,8 +183,9 @@ struct Xe3FmhaConfig {
       float* lse = nullptr,
       Xe35DescalePtrs descale_ptrs = {}) {
     static constexpr bool BlockScale = false;
-    static constexpr bool F8kvF16mma = false;
-    static constexpr bool PerTensorScale = sizeof_bits_v<ElementInput> == 8;
+    // 16-bit Q with fp8 KV: widen K/V in registers and run 16-bit MMAs.
+    static constexpr bool F8kvF16mma = sizeof_bits_v<ElementKV> == 8 && sizeof_bits_v<ElementInput> == 16;
+    static constexpr bool PerTensorScale = sizeof_bits_v<ElementKV> == 8;
     // Paged KV is always cached; non-paged runs as plain attention (CachedKV=false)
     // with the KV placed in the "new" slot, which is the upstream-tested path.
     static constexpr bool CachedKV = Paged;
@@ -191,8 +194,8 @@ struct Xe3FmhaConfig {
     static constexpr bool PagedKV = Paged;
 
     constexpr int SGTileQ = get<0>(shape_div(TileShapeQK{}, shape(SubgroupLayoutQK{})))();
-    using MMAOperation = XE_DPAS_TT<cute::gcd(SGTileQ, 8), float, ElementInput>;
-    using MMAOperationPV = XE_DPAS_TT<cute::gcd(SGTileQ, 8), float, ElementInput>;
+    using MMAOperation = XE_DPAS_TT<cute::gcd(SGTileQ, 8), float, ElementMma>;
+    using MMAOperationPV = XE_DPAS_TT<cute::gcd(SGTileQ, 8), float, ElementMma>;
     using SubgroupLayoutPV = decltype(cutlass::fmha::collective::get_sg_layout_pv(SubgroupLayoutQK{}));
 
     using TiledMMAQK = typename TiledMMAHelper<MMA_Atom<MMAOperation>, Layout<TileShapeQK>, SubgroupLayoutQK>::TiledMMA;
@@ -204,8 +207,8 @@ struct Xe3FmhaConfig {
     static constexpr int VTiles = get<1>(TileShapeOut{}) / get<1>(TileShapePV{});
 
     using TensorQ = decltype(make_dummy_tensor(ElementInput{}, StrideQ{}));
-    using TensorK = decltype(make_dummy_tensor(ElementInput{}, StrideK{}));
-    using TensorV = decltype(make_dummy_tensor(ElementInput{}, StrideV{}));
+    using TensorK = decltype(make_dummy_tensor(ElementKV{}, StrideK{}));
+    using TensorV = decltype(make_dummy_tensor(ElementKV{}, StrideV{}));
     using TensorO = decltype(make_dummy_tensor(ElementOutput{}, StrideO{}));
     using TensorScaleQ = decltype(make_dummy_tensor(ElementScale{}, StrideScale{}));
     using TensorScaleK = decltype(make_dummy_tensor(ElementScale{}, StrideScale{}));
@@ -298,9 +301,9 @@ struct Xe3FmhaConfig {
              head_dim},
             static_cast<const ElementInput*>(q_dense.data_ptr()),
             stride_q,
-            static_cast<const ElementInput*>(k_pool.data_ptr()),
+            static_cast<const ElementKV*>(k_pool.data_ptr()),
             stride_k,
-            static_cast<const ElementInput*>(v_pool.data_ptr()),
+            static_cast<const ElementKV*>(v_pool.data_ptr()),
             stride_v,
             static_cast<ElementOutput*>(out_dense.data_ptr()),
             stride_o,
@@ -314,9 +317,9 @@ struct Xe3FmhaConfig {
             k_descale,
             v_descale,
             32,
-            static_cast<const ElementInput*>(k_pool.data_ptr()),
+            static_cast<const ElementKV*>(k_pool.data_ptr()),
             stride_k,
-            static_cast<const ElementInput*>(v_pool.data_ptr()),
+            static_cast<const ElementKV*>(v_pool.data_ptr()),
             stride_v,
             sm_sink,
         },
@@ -354,9 +357,9 @@ struct Xe3FmhaConfig {
             {shape,
              static_cast<const ElementInput*>(q_dense.data_ptr()),
              stride_q,
-             static_cast<const ElementInput*>(k_pool.data_ptr()),
+             static_cast<const ElementKV*>(k_pool.data_ptr()),
              stride_k,
-             static_cast<const ElementInput*>(v_pool.data_ptr()),
+             static_cast<const ElementKV*>(v_pool.data_ptr()),
              stride_v,
              static_cast<ElementOutput*>(out_dense.data_ptr()),
              stride_o,
@@ -370,9 +373,9 @@ struct Xe3FmhaConfig {
              k_descale,
              v_descale,
              32,
-             static_cast<const ElementInput*>(k_pool.data_ptr()),
+             static_cast<const ElementKV*>(k_pool.data_ptr()),
              stride_k,
-             static_cast<const ElementInput*>(v_pool.data_ptr()),
+             static_cast<const ElementKV*>(v_pool.data_ptr()),
              stride_v,
              nullptr,
              static_cast<ElementOutput*>(out_dense.data_ptr()),
@@ -428,9 +431,9 @@ struct Xe3FmhaConfig {
             {shape,
              static_cast<const ElementInput*>(q_dense.data_ptr()),  // Q
              stride_q,                                              // dQ
-             static_cast<const ElementInput*>(k_pool.data_ptr()),   // K
+             static_cast<const ElementKV*>(k_pool.data_ptr()),   // K
              stride_k,                                              // dK
-             static_cast<const ElementInput*>(v_pool.data_ptr()),   // V
+             static_cast<const ElementKV*>(v_pool.data_ptr()),   // V
              stride_v,                                              // dV
              static_cast<ElementOutput*>(temp_out.data_ptr()),      // O
              stride_o,                                              // dO
@@ -444,9 +447,9 @@ struct Xe3FmhaConfig {
              k_descale,                                             // scale_k
              v_descale,                                             // scale_v
              32,                                                    // group_size
-             static_cast<const ElementInput*>(k_pool.data_ptr()),   // K_cache
+             static_cast<const ElementKV*>(k_pool.data_ptr()),   // K_cache
              stride_k,                                              // dK_cache
-             static_cast<const ElementInput*>(v_pool.data_ptr()),   // V_cache
+             static_cast<const ElementKV*>(v_pool.data_ptr()),   // V_cache
              stride_v,                                              // dV_cache
              nullptr,                                               // sm_sink
              static_cast<ElementOutput*>(temp_out.data_ptr()),      // Oaccum
@@ -584,8 +587,8 @@ struct Xe3FmhaConfig {
     static constexpr int VTiles = get<1>(TileShapeOut{}) / get<1>(TileShapePV{});
 
     using TensorQ = decltype(make_dummy_tensor(ElementInput{}, StrideQ{}));
-    using TensorK = decltype(make_dummy_tensor(ElementInput{}, StrideK{}));
-    using TensorV = decltype(make_dummy_tensor(ElementInput{}, StrideV{}));
+    using TensorK = decltype(make_dummy_tensor(ElementKV{}, StrideK{}));
+    using TensorV = decltype(make_dummy_tensor(ElementKV{}, StrideV{}));
     using TensorO = decltype(make_dummy_tensor(ElementOutput{}, StrideO{}));
     using TensorScaleQ = decltype(make_dummy_tensor(ElementScale{}, StrideScale{}));
     using TensorScaleK = decltype(make_dummy_tensor(ElementScale{}, StrideScale{}));
@@ -652,9 +655,9 @@ struct Xe3FmhaConfig {
              head_dim},
             static_cast<const ElementInput*>(q_dense.data_ptr()),
             stride_q,
-            static_cast<const ElementInput*>(k_pool.data_ptr()),
+            static_cast<const ElementKV*>(k_pool.data_ptr()),
             stride_k,
-            static_cast<const ElementInput*>(v_pool.data_ptr()),
+            static_cast<const ElementKV*>(v_pool.data_ptr()),
             stride_v,
             static_cast<ElementOutput*>(out_dense.data_ptr()),
             stride_o,
@@ -710,6 +713,13 @@ use_kv_split_decode_tile(int head_dim, int page_size, int total_rows, bool is_lo
 // above needs 128-token pages). Shared by the kernel dispatch and the host split heuristic.
 inline bool use_fp8_p64_decode_tile(bool is_fp8, int head_dim, int page_size, int total_rows, bool is_local) {
   return is_fp8 && head_dim == 128 && page_size == 64 && total_rows <= 8 && !is_local;
+}
+
+// bf16 Q over fp8 KV on the page-64 tile: small grids use the 4-subgroup tile (half-full
+// grids only for short caches, where per-WG latency dominates); the cache split count is
+// choose_decode_kv_splits either way.
+inline bool use_bf16q_wide_tile(int slots, int max_seqlen_k) {
+  return slots < 32 || (slots < 64 && max_seqlen_k <= 2048);
 }
 
 // Whether bf16 paged single-token decode runs the GQA decode tile
@@ -1148,6 +1158,64 @@ void dispatch_xe3_kernel(
           using ShapePV = Shape<_8, _64, _64>;
           using ShapeOut = Shape<_8, _128>;
           using SubgroupLayoutQK = Layout<Shape<_1, _1, _1>>;
+          if (q_dense.scalar_type() == at::ScalarType::BFloat16) {
+            // bf16 Q: fp8 K/V widened to fp16 in registers (range-guarded fp16 Q), no Q quantization.
+#define XE35_RUN_BF16Q(CAUSAL, MMA, QK, PV, OUT, SGL)                                                                \
+  Xe3FmhaConfig<cutlass::bfloat16_t, OutputElement, Element, MMA>::                                                  \
+      template run<CAUSAL, false, false, 2, false, Paged, QK, PV, OUT, SGL, true, -1>(                               \
+          q_dense,                                                                                                   \
+          k_pool,                                                                                                    \
+          v_pool,                                                                                                    \
+          page_table,                                                                                                \
+          num_pages_per_seq,                                                                                         \
+          cu_seqlens_q,                                                                                              \
+          cu_seqlens_k_cache,                                                                                        \
+          out_dense,                                                                                                 \
+          batch,                                                                                                     \
+          num_heads_q,                                                                                               \
+          num_heads_kv,                                                                                              \
+          max_seqlen_q,                                                                                              \
+          max_seqlen_kv_cache,                                                                                       \
+          HeadDim,                                                                                                   \
+          page_size,                                                                                                 \
+          1.0f,                                                                                                      \
+          k_descale,                                                                                                 \
+          v_descale,                                                                                                 \
+          softmax_scale,                                                                                             \
+          window_size_left,                                                                                          \
+          window_size_right,                                                                                         \
+          nullptr,                                                                                                   \
+          num_kv_splits,                                                                                             \
+          lse,                                                                                                       \
+          Xe35DescalePtrs{nullptr, descale_ptrs.k, descale_ptrs.v})
+            // Few (batch, kv head) slots: 4 subgroups split each KV tile to cut per-WG latency.
+            // Full grids keep one subgroup per WG; more concurrent streams thrash DRAM.
+            if (use_bf16q_wide_tile(batch * num_heads_kv, max_seqlen_kv_cache)) {
+              using QK4 = Shape<_8, _64, _64>;
+              using PV4 = Shape<_8, _32, _64>;
+              using SG4 = Layout<Shape<_1, _4, _1>>;
+              if (is_causal)
+                XE35_RUN_BF16Q(true, cutlass::half_t, QK4, PV4, ShapeOut, SG4);
+              else
+                XE35_RUN_BF16Q(false, cutlass::half_t, QK4, PV4, ShapeOut, SG4);
+            } else if (batch * num_heads_kv >= 128 && batch * num_heads_kv < 256) {
+              // Mid grids: 2 subgroups per WG, still few enough streams for DRAM.
+              using QK2 = Shape<_8, _64, _64>;
+              using PV2 = Shape<_8, _32, _64>;
+              using SG2 = Layout<Shape<_1, _2, _1>>;
+              if (is_causal)
+                XE35_RUN_BF16Q(true, cutlass::half_t, QK2, PV2, ShapeOut, SG2);
+              else
+                XE35_RUN_BF16Q(false, cutlass::half_t, QK2, PV2, ShapeOut, SG2);
+            } else {
+              if (is_causal)
+                XE35_RUN_BF16Q(true, cutlass::half_t, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+              else
+                XE35_RUN_BF16Q(false, cutlass::half_t, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+            }
+#undef XE35_RUN_BF16Q
+            return;
+          }
           if (is_causal)
             XE35_RUN(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
           else
