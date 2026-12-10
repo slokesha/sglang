@@ -431,9 +431,9 @@ struct Xe3FmhaConfig {
             {shape,
              static_cast<const ElementInput*>(q_dense.data_ptr()),  // Q
              stride_q,                                              // dQ
-             static_cast<const ElementKV*>(k_pool.data_ptr()),   // K
+             static_cast<const ElementKV*>(k_pool.data_ptr()),      // K
              stride_k,                                              // dK
-             static_cast<const ElementKV*>(v_pool.data_ptr()),   // V
+             static_cast<const ElementKV*>(v_pool.data_ptr()),      // V
              stride_v,                                              // dV
              static_cast<ElementOutput*>(temp_out.data_ptr()),      // O
              stride_o,                                              // dO
@@ -447,9 +447,9 @@ struct Xe3FmhaConfig {
              k_descale,                                             // scale_k
              v_descale,                                             // scale_v
              32,                                                    // group_size
-             static_cast<const ElementKV*>(k_pool.data_ptr()),   // K_cache
+             static_cast<const ElementKV*>(k_pool.data_ptr()),      // K_cache
              stride_k,                                              // dK_cache
-             static_cast<const ElementKV*>(v_pool.data_ptr()),   // V_cache
+             static_cast<const ElementKV*>(v_pool.data_ptr()),      // V_cache
              stride_v,                                              // dV_cache
              nullptr,                                               // sm_sink
              static_cast<ElementOutput*>(temp_out.data_ptr()),      // Oaccum
@@ -1160,33 +1160,33 @@ void dispatch_xe3_kernel(
           using SubgroupLayoutQK = Layout<Shape<_1, _1, _1>>;
           if (q_dense.scalar_type() == at::ScalarType::BFloat16) {
             // bf16 Q: fp8 K/V widened to fp16 in registers (range-guarded fp16 Q), no Q quantization.
-#define XE35_RUN_BF16Q(CAUSAL, MMA, QK, PV, OUT, SGL)                                                                \
-  Xe3FmhaConfig<cutlass::bfloat16_t, OutputElement, Element, MMA>::                                                  \
-      template run<CAUSAL, false, false, 2, false, Paged, QK, PV, OUT, SGL, true, -1>(                               \
-          q_dense,                                                                                                   \
-          k_pool,                                                                                                    \
-          v_pool,                                                                                                    \
-          page_table,                                                                                                \
-          num_pages_per_seq,                                                                                         \
-          cu_seqlens_q,                                                                                              \
-          cu_seqlens_k_cache,                                                                                        \
-          out_dense,                                                                                                 \
-          batch,                                                                                                     \
-          num_heads_q,                                                                                               \
-          num_heads_kv,                                                                                              \
-          max_seqlen_q,                                                                                              \
-          max_seqlen_kv_cache,                                                                                       \
-          HeadDim,                                                                                                   \
-          page_size,                                                                                                 \
-          1.0f,                                                                                                      \
-          k_descale,                                                                                                 \
-          v_descale,                                                                                                 \
-          softmax_scale,                                                                                             \
-          window_size_left,                                                                                          \
-          window_size_right,                                                                                         \
-          nullptr,                                                                                                   \
-          num_kv_splits,                                                                                             \
-          lse,                                                                                                       \
+#define XE35_RUN_BF16Q(CAUSAL, MMA, QK, PV, OUT, SGL)                                  \
+  Xe3FmhaConfig<cutlass::bfloat16_t, OutputElement, Element, MMA>::                    \
+      template run<CAUSAL, false, false, 2, false, Paged, QK, PV, OUT, SGL, true, -1>( \
+          q_dense,                                                                     \
+          k_pool,                                                                      \
+          v_pool,                                                                      \
+          page_table,                                                                  \
+          num_pages_per_seq,                                                           \
+          cu_seqlens_q,                                                                \
+          cu_seqlens_k_cache,                                                          \
+          out_dense,                                                                   \
+          batch,                                                                       \
+          num_heads_q,                                                                 \
+          num_heads_kv,                                                                \
+          max_seqlen_q,                                                                \
+          max_seqlen_kv_cache,                                                         \
+          HeadDim,                                                                     \
+          page_size,                                                                   \
+          1.0f,                                                                        \
+          k_descale,                                                                   \
+          v_descale,                                                                   \
+          softmax_scale,                                                               \
+          window_size_left,                                                            \
+          window_size_right,                                                           \
+          nullptr,                                                                     \
+          num_kv_splits,                                                               \
+          lse,                                                                         \
           Xe35DescalePtrs{nullptr, descale_ptrs.k, descale_ptrs.v})
             // Few (batch, kv head) slots: 4 subgroups split each KV tile to cut per-WG latency.
             // Full grids keep one subgroup per WG; more concurrent streams thrash DRAM.

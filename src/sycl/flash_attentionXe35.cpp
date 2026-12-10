@@ -216,16 +216,16 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
   }
 
   TORCH_CHECK(
-      !bf16q_fp8kv || (is_paged && max_seqlen_q == 1 &&
-                       xe35_fmha::use_fp8_p64_decode_tile(
-                           true, head_dim, page_size, num_heads_q / num_heads_kv, is_local)),
+      !bf16q_fp8kv ||
+          (is_paged && max_seqlen_q == 1 &&
+           xe35_fmha::use_fp8_p64_decode_tile(true, head_dim, page_size, num_heads_q / num_heads_kv, is_local)),
       "flash_attentionXe35: bf16 q with an fp8 KV cache is only supported by the page-64 decode tile");
   TORCH_CHECK(!bf16q_fp8kv || !q_descale_.has_value(), "flash_attentionXe35: bf16 q does not take a q_descale");
 
   Xe35DispatchFn* dispatch;
   if (is_paged) {
-    dispatch =
-        max_seqlen_q == 1 ? get_xe35_decode_dispatch(head_dim, kv_dtype) : get_xe35_prefill_dispatch(head_dim, kv_dtype);
+    dispatch = max_seqlen_q == 1 ? get_xe35_decode_dispatch(head_dim, kv_dtype)
+                                 : get_xe35_prefill_dispatch(head_dim, kv_dtype);
   } else {
     TORCH_CHECK(!is_fp8, "flash_attentionXe35: non-paged FP8 is not supported");
     if (max_seqlen_q == 1) {

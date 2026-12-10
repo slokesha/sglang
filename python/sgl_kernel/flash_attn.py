@@ -86,7 +86,9 @@ def _maybe_quantize_q_for_fp8_kv(q, q_descale, kv_dtype):
     return q, q_descale
 
 
-def bf16q_fp8kv_decode_supported(q, q_descale, k_cache, page_table, max_seqlen_q, cu_seqlens_q, window_size, sinks):
+def bf16q_fp8kv_decode_supported(
+    q, q_descale, k_cache, page_table, max_seqlen_q, cu_seqlens_q, window_size, sinks
+):
     # Paged single-token fp8-KV decode the kernel runs with bf16 q (mirrors use_fp8_p64_decode_tile).
     if q.dtype != torch.bfloat16 or q_descale is not None or sinks is not None:
         return False
@@ -350,7 +352,14 @@ def _flash_attn_with_kvcache_legacy(
         cache_seqlens = maybe_contiguous(cache_seqlens)
 
     if not bf16q_fp8kv_decode_supported(
-        q, q_descale, k_cache, page_table, max_seqlen_q, cu_seqlens_q, window_size, sinks
+        q,
+        q_descale,
+        k_cache,
+        page_table,
+        max_seqlen_q,
+        cu_seqlens_q,
+        window_size,
+        sinks,
     ):
         q, q_descale = _maybe_quantize_q_for_fp8_kv(q, q_descale, k_cache.dtype)
 

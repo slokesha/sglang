@@ -56,17 +56,36 @@ def test_bf16q_fp8kv_paged_decode(kv_dtype, heads_q, heads_kv, lengths):
     num_pages = batch * pages_per_seq + 4
     k_cache = torch.randn(num_pages, PAGE, heads_kv, HEAD_DIM).to(kv_dtype).to(dev)
     v_cache = torch.randn(num_pages, PAGE, heads_kv, HEAD_DIM).to(kv_dtype).to(dev)
-    page_table = torch.randperm(num_pages)[: batch * pages_per_seq].view(batch, pages_per_seq).int().to(dev)
+    page_table = (
+        torch.randperm(num_pages)[: batch * pages_per_seq]
+        .view(batch, pages_per_seq)
+        .int()
+        .to(dev)
+    )
     cache_seqlens = torch.tensor(lengths, dtype=torch.int32, device=dev)
     q = torch.randn(batch, heads_q, HEAD_DIM).to(torch.bfloat16).to(dev)
     cu_seqlens_q = torch.arange(0, batch + 1, dtype=torch.int32, device=dev)
     one = torch.ones(1, dtype=torch.float32, device=dev)
 
-    assert bf16q_fp8kv_decode_supported(q, None, k_cache, page_table, 1, cu_seqlens_q, (-1, -1), None)
-    out = flash_attn_with_kvcache(
-        q, k_cache, v_cache, cache_seqlens=cache_seqlens, page_table=page_table, cu_seqlens_q=cu_seqlens_q,
-        max_seqlen_q=1, causal=True, k_descale=one, v_descale=one,
-    ).float().cpu()
+    assert bf16q_fp8kv_decode_supported(
+        q, None, k_cache, page_table, 1, cu_seqlens_q, (-1, -1), None
+    )
+    out = (
+        flash_attn_with_kvcache(
+            q,
+            k_cache,
+            v_cache,
+            cache_seqlens=cache_seqlens,
+            page_table=page_table,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=1,
+            causal=True,
+            k_descale=one,
+            v_descale=one,
+        )
+        .float()
+        .cpu()
+    )
     ref = _reference(q, k_cache, v_cache, page_table, lengths, heads_kv)
     rel = ((out - ref).norm() / ref.norm()).item()
     assert torch.isfinite(out).all()
@@ -78,5 +97,9 @@ def test_route_rejects_non_decode():
     page_table = torch.zeros(1, 4, dtype=torch.int32)
     q = torch.empty(2, 64, HEAD_DIM, dtype=torch.bfloat16)
     cu = torch.tensor([0, 2], dtype=torch.int32)
-    assert not bf16q_fp8kv_decode_supported(q, None, k_cache, page_table, 2, cu, (-1, -1), None)  # prefill
-    assert not bf16q_fp8kv_decode_supported(q[:1], None, k_cache, page_table, 1, cu[:2] // 2, (63, 0), None)  # window
+    assert not bf16q_fp8kv_decode_supported(
+        q, None, k_cache, page_table, 2, cu, (-1, -1), None
+    )  # prefill
+    assert not bf16q_fp8kv_decode_supported(
+        q[:1], None, k_cache, page_table, 1, cu[:2] // 2, (63, 0), None
+    )  # window
