@@ -124,6 +124,17 @@ inline int choose_decode_kv_splits(int slots, int max_tiles) {
   return std::max(1, splits);
 }
 
+// bf16 Q / fp8 KV, one-subgroup tile: fill one wave of 256 WGs (8 per Xe core), rounding down.
+inline int choose_bf16q_fp8kv_decode_kv_splits(int slots, int max_tiles) {
+  constexpr int wave_wgs = 256;
+  constexpr int max_splits = 8;
+  constexpr int min_tiles_per_split = 4;
+  int splits = wave_wgs / std::max(1, slots);
+  splits = std::min(splits, max_splits);
+  splits = std::min(splits, max_tiles / min_tiles_per_split);
+  return std::max(1, splits);
+}
+
 template <class Element, class OutputElement = Element, class ElementKV_ = Element, class ElementMma_ = Element>
 struct Xe3FmhaConfig {
   using ElementInput = Element;
@@ -1189,7 +1200,7 @@ void dispatch_xe3_kernel(
           lse,                                                                         \
           Xe35DescalePtrs{nullptr, descale_ptrs.k, descale_ptrs.v})
             // Few (batch, kv head) slots: 4 subgroups split each KV tile to cut per-WG latency.
-            // Full grids keep one subgroup per WG; more concurrent streams thrash DRAM.
+            // Otherwise one subgroup per WG; KV splits fill the grid.
             if (use_bf16q_wide_tile(batch * num_heads_kv, max_seqlen_kv_cache)) {
               using QK4 = Shape<_8, _64, _64>;
               using PV4 = Shape<_8, _32, _64>;
@@ -1198,15 +1209,6 @@ void dispatch_xe3_kernel(
                 XE35_RUN_BF16Q(true, cutlass::half_t, QK4, PV4, ShapeOut, SG4);
               else
                 XE35_RUN_BF16Q(false, cutlass::half_t, QK4, PV4, ShapeOut, SG4);
-            } else if (batch * num_heads_kv >= 128 && batch * num_heads_kv < 256) {
-              // Mid grids: 2 subgroups per WG, still few enough streams for DRAM.
-              using QK2 = Shape<_8, _64, _64>;
-              using PV2 = Shape<_8, _32, _64>;
-              using SG2 = Layout<Shape<_1, _2, _1>>;
-              if (is_causal)
-                XE35_RUN_BF16Q(true, cutlass::half_t, QK2, PV2, ShapeOut, SG2);
-              else
-                XE35_RUN_BF16Q(false, cutlass::half_t, QK2, PV2, ShapeOut, SG2);
             } else {
               if (is_causal)
                 XE35_RUN_BF16Q(true, cutlass::half_t, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);

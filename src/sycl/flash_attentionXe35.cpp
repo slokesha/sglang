@@ -280,8 +280,11 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
                                  : (is_paged ? num_pages_per_seq * page_size : static_cast<int>(k.size(0) / batch));
     num_kv_splits = get_num_splits(batch, num_heads_kv, effective_seqlen_k);
     if (bf16q_fp8kv) {
-      num_kv_splits =
-          xe35_fmha::choose_decode_kv_splits(batch * num_heads_kv, std::max(1, (effective_seqlen_k + 63) / 64));
+      const int slots = batch * num_heads_kv;
+      const int max_tiles = std::max(1, (effective_seqlen_k + 63) / 64);
+      num_kv_splits = xe35_fmha::use_bf16q_wide_tile(slots, effective_seqlen_k)
+                          ? xe35_fmha::choose_decode_kv_splits(slots, max_tiles)
+                          : xe35_fmha::choose_bf16q_fp8kv_decode_kv_splits(slots, max_tiles);
     }
     // Bf16 paged decode on the GQA decode tile uses its own heuristic (choose_decode_kv_splits).
     if (xe35_fmha::use_gqa_decode_tile(
