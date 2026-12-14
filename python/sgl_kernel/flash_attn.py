@@ -1,3 +1,4 @@
+import os
 from typing import List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -1033,7 +1034,24 @@ def flash_attn_with_kvcache(*args, **kwargs):
     both paths; see `flash_attn_varlen_func`."""
     impl = (
         _flash_attn_with_kvcache_deepklox
-        if use_deepklox_api() and not disable_deepklox_fa()
+        if use_deepklox_api()
+        and not disable_deepklox_fa()
+        and not _decode_on_native_kernel(kwargs)
         else _flash_attn_with_kvcache_legacy
     )
     return impl(*args, **kwargs)
+
+
+# Single-token paged decode with page-table capacity > this many tokens skips deepklox (0 = off).
+_DEEPKLOX_DECODE_MAX_KV = int(
+    os.environ.get("SGL_XPU_DEEPKLOX_DECODE_MAX_KV", "0") or 0
+)
+
+
+def _decode_on_native_kernel(kwargs) -> bool:
+    if _DEEPKLOX_DECODE_MAX_KV <= 0 or kwargs.get("max_seqlen_q") != 1:
+        return False
+    page_table, k_cache = kwargs.get("page_table"), kwargs.get("k_cache")
+    if page_table is None or k_cache is None or k_cache.dim() != 4:
+        return False
+    return page_table.shape[1] * k_cache.shape[1] > _DEEPKLOX_DECODE_MAX_KV

@@ -264,15 +264,17 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
         return 1;
       }
 
-      // 2. Already enough parallelism (>= min(64, target_wgs) workgroups):
-      //    extra splits only add reduce traffic, so keep a single kernel.
-      if (cur_parallel_d >= std::min(64, target_wgs)) {
+      // 2. Already enough parallelism: keep a single kernel. The generic tile (target 128)
+      //    needs the full grid; the decode tiles saturate DRAM at min(64, target_wgs).
+      if (cur_parallel_d >= (target_wgs == 128 ? target_wgs : std::min(64, target_wgs))) {
         return 1;
       }
 
       // 3. Otherwise scale splits up toward target_wgs. Capped at 8
       //    (more splits cost reduce traffic) and by >= 16 KV blocks per split.
-      const int want = (target_wgs + cur_parallel_d - 1) / cur_parallel_d;
+      //    The generic tile rounds down to avoid a partial second wave.
+      const int want =
+          target_wgs == 128 ? target_wgs / cur_parallel_d : (target_wgs + cur_parallel_d - 1) / cur_parallel_d;
       return std::max(1, std::min({want, 8, total_blocks / 16}));
     };
     int effective_seqlen_k = max_seqlen_k > 0
